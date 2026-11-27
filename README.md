@@ -1,5 +1,7 @@
 # Wormhole
 
+**Version 1.0.1** · [What's new](#whats-new-in-v101)
+
 A small, private messenger that runs entirely on **Cloudflare Pages + Workers KV**. There are no servers to manage, no database to provision and no build step: one static page, a handful of serverless functions, and one KV namespace.
 
 | | |
@@ -9,6 +11,7 @@ A small, private messenger that runs entirely on **Cloudflare Pages + Workers KV
 | **Live chat** | Device to device over WebRTC ([Trystero](https://github.com/dmotz/trystero), signalled through public Nostr relays), with a KV fallback when a direct channel can't be opened. |
 | **History** | Every message is also saved to KV, AES-GCM encrypted, so a new device or a reload gets the conversation back. |
 | **Files** | Streamed peer to peer in encrypted 128 KB chunks. The receiver must accept each file. Only metadata is ever stored in KV. |
+| **Voice messages** | Record up to 1 minute with a live waveform, review it, then send. Sent like a file (encrypted with your chosen method) and plays in the chat with a waveform player. |
 | **Receipts, recall, clear** | Delivered and read ticks, a 10-minute message recall, and a per-account "clear conversation" that also clears the shared-files list. |
 | **Typing indicator** | Live "typing…" status (can be turned off). |
 | **Notifications** | Desktop notifications for new messages and file requests, with per-chat mute. |
@@ -17,21 +20,72 @@ A small, private messenger that runs entirely on **Cloudflare Pages + Workers KV
 
 ---
 
+## What's new in v1.0.1
+
+The big changes are a proper **settings dialog**, **six languages** and a choice between **AES-256 and AES-128**, plus fixes to clearing chats and to sidebar motion. Everything from v1.0.0 keeps working; see [Upgrading from v1.0.0](#upgrading-from-v100).
+
+### New
+
+- **Settings dialog.** A gear button in the sidebar footer replaces the old sun/moon theme toggle. It opens a dialog (sections on the left, options on the right) over a blurred app, and works on phones too. Choices are saved in the browser, and **Reset to defaults** restores everything.
+  - **Appearance:** theme (Light / Dark / System, which follows the OS live), language, text size, compact messages, reduce motion.
+  - **Notifications:** desktop notifications on/off, message preview, test alert, unread count in the tab title, and a list of muted chats with *Unmute*.
+  - **Messages:** Enter sends (or Ctrl/⌘ + Enter), 12/24-hour time, read receipts, typing indicator.
+  - **Encryption:** AES-256 or AES-128 (below).
+- **Six languages.** English, 中文, Français, Русский, Español and العربية, the UN's official languages. *Auto* follows the browser's language. Arabic gets a fully mirrored right-to-left layout. Dates and times follow the language, and the server's error messages are translated too. The translations are built into `index.html`, so there is no extra file to deploy.
+- **Choice of encryption method.** AES-256-GCM stays the default and the recommendation; AES-128-GCM is optional. It applies to the saved message history and to the files you send. Each message and file carries its own method, so the other person always reads it correctly, whatever their own setting is.
+- **Voice messages.** A microphone button next to Send turns the typing bar into a recorder: ✕ on the left, live level dashes in the middle that jump as you speak, a timer and a stop square on the right. After stopping, the bar shows your recording (▶ to preview, ✕ to discard) and the stop square becomes a ✓; tapping ✓ sends it. Recordings are limited to **1 minute**. They follow the encryption method chosen in Settings, are accepted automatically by the receiver, and play in the chat with a waveform player.
+- **Text size** now scales text across the whole app, not just messages.
+
+### Improved
+
+- **Sidebar focus bar.** The marker next to the open chat now accelerates, cruises and settles, instead of jumping most of the way at once and then crawling. Its stretch effect is subtler.
+- **Settings animation.** Every row of an options pane fades in one after another, top to bottom.
+- **Faster sending.** A voice message now streams right behind its offer instead of waiting for the receiver's accept, which saves a full network round trip. The encryption key is prepared while you are still recording, "sent" and "received" no longer wait for the local database write (it happens in the background), chunk pacing no longer relies on timers that browsers throttle in background tabs, and recordings are mono at 24 kbps (about a quarter smaller). On a simulated link a voice message became playable about **45–50% sooner**. Regular files still wait for the receiver to accept, and large files are limited by bandwidth.
+- **Conversation list.** The preview and time now update when a file or voice message arrives or is sent (they used to wait for the next text message).
+- **Accessibility.** The settings sections are a proper tab list (arrow keys, Home / End), Esc closes the dialog and returns focus, and the page sets `lang` and `dir` for screen readers. Message text picks its own direction, so mixed-language chats read correctly.
+
+### Fixed
+
+- **Clearing a chat now also clears its Shared files.** Before, the files stayed listed after *Clear conversation*. Now the list follows the chat and only shows files that are still part of it. It works per account, like messages: the other person keeps theirs until they clear too, and once both have, the file records are deleted. Files still being transferred stay listed, and files shared after a clear show up normally.
+
+### Under the hood
+
+- **API:** `POST friends/history` accepts an optional `alg` (`A256GCM` or `A128GCM`); omitted means AES-256-GCM, anything else returns `400 invalid_alg`. `GET friends/history-get` returns each message's `alg`.
+- **Data:** history records gain an `a` field naming their method; records without it are AES-256-GCM. The AES-128 key is derived from the existing pair key with HKDF-SHA-256, so no new key is stored. File offers and every `file-chunk` frame carry `alg`.
+- **Files list:** `GET files/meta-list` leaves out files the caller's account cleared, and `friends/clear` destroys a file's metadata once both accounts cleared it. The cleared-ids ledger accepts `file-<fileId>` or the bare `fileId`.
+- **Voice messages** reuse the file pipeline: a file offer with an extra `voice: { dur, peaks }` field, sent over the same encrypted `file-chunk` frames (so `alg` applies). The sender does not wait for an accept: the chunks follow the offer on the same ordered channel. The receiver auto-accepts an offer only if it is `audio/*`, at most 2 MB and at most 61 s (its `file-accept` carries `auto: true`, which the sender treats as an echo); anything else gets the normal *Accept / Decline* card, and a later non-automatic accept makes the sender send the data once more. No server change: the metadata record is the same as for any file.
+- **Browser storage:** new `wh-settings` key (all personal settings except theme). `chat-theme` is unchanged.
+- **Nothing new to configure:** no new files to deploy, bindings or environment variables. Files changed: `index.html`, `functions/_lib/friends.js`, `functions/api/friends/history.js`, this README, and the version number in `package.json`.
+
+### Upgrading from v1.0.0
+
+1. **Deploy the whole project**, not just `index.html`. The browser and the functions work together for the encryption choice and the shared-files clearing.
+2. **No migration.** Accounts, friendships and history are untouched; existing messages are read as AES-256-GCM.
+3. **Hard refresh** (Ctrl/⌘ + Shift + R) so browsers don't keep the old page.
+4. **Mixed versions:** an old server ignores `alg`, so messages stay AES-256 until the functions are updated. A person still on a v1.0.0 page receives a voice message as an ordinary file (with an *Accept* card) rather than a player. A browser still showing v1.0.0 can't decrypt AES-128 file chunks, so keep **AES-256** for file transfers until everyone has refreshed. Saved messages are decrypted by the server and are readable by any version.
+
+### v1.0.0
+
+The first release: accounts with 8-digit IDs, friend requests, live WebRTC chat with an encrypted KV archive (AES-256-GCM), peer-to-peer file transfer, delivered and read ticks, 10-minute recall, per-account clear conversation, notifications with per-chat mute, and a light/dark toggle.
+
+---
+
 ## Contents
 
-1. [How it works](#how-it-works)
-2. [Project layout](#project-layout)
-3. [Deploy](#deploy)
-4. [Using the app](#using-the-app)
-5. [Settings](#settings)
-6. [Languages](#languages)
-7. [Encryption and privacy](#encryption-and-privacy)
-8. [Data model (KV)](#data-model-kv)
-9. [API](#api)
-10. [Browser storage](#browser-storage)
-11. [Security notes](#security-notes)
-12. [Limits](#limits)
-13. [Troubleshooting](#troubleshooting)
+1. [What's new in v1.0.1](#whats-new-in-v101)
+2. [How it works](#how-it-works)
+3. [Project layout](#project-layout)
+4. [Deploy](#deploy)
+5. [Using the app](#using-the-app)
+6. [Settings](#settings)
+7. [Languages](#languages)
+8. [Encryption and privacy](#encryption-and-privacy)
+9. [Data model (KV)](#data-model-kv)
+10. [API](#api)
+11. [Browser storage](#browser-storage)
+12. [Security notes](#security-notes)
+13. [Limits](#limits)
+14. [Troubleshooting](#troubleshooting)
 
 ---
 
@@ -127,6 +181,8 @@ npm run dev           # wrangler pages dev . --kv WORM_HOLE   (local KV, no clou
 
 **Send files.** Use the paperclip, drag a file onto the chat, or paste from the clipboard. The other person gets an *Accept / Decline* card; nothing is transferred until they accept. Images open in a viewer with zoom and arrow-key navigation; videos and audio play inline.
 
+**Send a voice message.** Tap the microphone button (browsers ask for microphone permission the first time, and need https or localhost). The typing bar becomes a recorder: **✕** cancels, the dashes in the middle jump with your voice, the timer counts toward the **1:00** limit (it stops by itself there), and the **■** stops. Then you can press **▶** to listen, **✕** to throw it away, or **✓** to send. Voice messages travel peer to peer like files, so the other person has to be online and connected; otherwise you get a notice and your recording is kept. The receiver accepts them automatically, and they play in the chat with a waveform player. Leaving the chat while recording discards the recording.
+
 **Contact panel.** Mute notifications, search the chat, see the ID and local time of the other person, and browse *Shared files*.
 
 **Clear conversation** (chat menu). Hides the messages **and the shared files** of that chat for your account on every device. The other person keeps their copy until they clear it too; when both have, the records are deleted from KV. New messages and files after a clear appear normally. See [Clearing a conversation](#clearing-a-conversation).
@@ -206,7 +262,7 @@ The interface ships in the six official UN languages: **English, 中文 (简体)
 |---|---|
 | Live messages | Sent over a WebRTC data channel, which the browser encrypts (DTLS). |
 | Message archive in KV | AES-GCM with a per-pair key, encrypted by the server. |
-| File bytes | Never stored. Sent over the data channel in 128 KB chunks, each chunk encrypted with AES-GCM in the browser on top of DTLS. |
+| File bytes and voice messages | Never stored. Sent over the data channel in 128 KB chunks, each chunk encrypted with AES-GCM in the browser on top of DTLS. A voice message is a small audio file, so it uses the same method you chose in Settings. |
 | Passwords | Salted PBKDF2-SHA256 hash (default 100 000 iterations); the password itself is never stored. |
 | Sessions | Random token in an `HttpOnly; SameSite=Lax` cookie (`Secure` on https); KV holds only its SHA-256, so a KV read can't be replayed as a login. |
 
@@ -215,7 +271,7 @@ The interface ships in the six official UN languages: **English, 中文 (简体)
 The **sender** picks the method and every encrypted item carries it, so the reader never needs to know the sender's setting:
 
 - **Message archive:** the browser sends `alg` with `POST /api/friends/history`; the server encrypts with it and stores it on the record as `a`. A missing `a` (records from before this option existed) means AES-256-GCM. An unknown `alg` is rejected with `400 invalid_alg`. `history-get` returns each message's `alg`.
-- **Files:** the offer and every `file-chunk` frame carry `alg`; the receiver decrypts each chunk with the method named in that chunk (missing or unknown = AES-256-GCM).
+- **Files and voice messages:** the offer and every `file-chunk` frame carry `alg`; the receiver decrypts each chunk with the method named in that chunk (missing or unknown = AES-256-GCM).
 - **Keys:** AES-256-GCM uses the pair key directly. AES-128-GCM uses a 128-bit key derived from the same pair key with HKDF-SHA-256 (zero salt, info `wh-aes-128-gcm`), computed identically on the server and in the browser, so no extra key is stored.
 - **Not affected:** live P2P messages (WebRTC's own encryption) and messages already sent. Each keeps the method it was sent with, so changing the setting never makes old history unreadable, and people can always read what you send.
 
@@ -332,7 +388,7 @@ Error messages are English; the browser translates the known ones.
 
 ### Live (peer-to-peer) messages
 
-Sent over the WebRTC data channel as small objects with a `kind`: `msg`, `read`, `seen`, `typing`, `recall`, and for files `file-offer`, `file-accept`, `file-reject`, `file-chunk` and `file-done`. The room name is derived from the sorted pair of ids, so both sides join the same room without any extra round trip.
+Sent over the WebRTC data channel as small objects with a `kind`: `msg`, `read`, `seen`, `typing`, `recall`, and for files and voice messages `file-offer`, `file-accept`, `file-reject`, `file-chunk` and `file-done` (a voice message is a `file-offer` with a `voice` field). The room name is derived from the sorted pair of ids, so both sides join the same room without any extra round trip.
 
 ---
 
@@ -366,9 +422,9 @@ Deleting browser data removes settings and local file content, never the account
 
 ## Limits
 
-- History is capped at the newest **200** messages per chat; file metadata at **100** per chat; messages at **2000** characters.
+- History is capped at the newest **200** messages per chat; file metadata at **100** per chat; messages at **2000** characters; voice messages at **1 minute** (and 2 MB on the receiving side).
 - A message cleared by one account stays visible to the other account until *they* clear it too (by design).
-- Live delivery needs both devices online and able to reach a relay and each other (WebRTC, with no TURN server configured). When the direct channel can't be opened, messages still arrive through the KV archive on the next poll, but typing indicators and file transfers need the direct channel.
+- Live delivery needs both devices online and able to reach a relay and each other (WebRTC, with no TURN server configured). When the direct channel can't be opened, messages still arrive through the KV archive on the next poll, but typing indicators, file transfers and voice messages need the direct channel.
 - KV's eventual consistency means other devices may take up to about a minute to reflect a change made from a different region.
 - Notifications need the page to be open (a background tab is fine) and a secure (https) origin.
 
@@ -382,4 +438,6 @@ Deleting browser data removes settings and local file content, never the account
 | The language (or another new feature) doesn't change after an update | The browser is serving the old page. Hard refresh (Ctrl/⌘ + Shift + R) and make sure the new `index.html` is what's deployed. |
 | Messages arrive but files or "typing…" don't | The direct WebRTC channel isn't up (restrictive network, blocked relays). Try another network, or set your own relays in `RELAY_URLS`. |
 | Notifications never appear | The site must be on https and the permission must be *Allow* in the browser's site settings; also check *Settings → Notifications* isn't paused and the chat isn't muted. |
+| The microphone button does nothing, or says access was denied | The page must be on https (or localhost) and the browser's site permission for the microphone must be *Allow*. Without MediaRecorder support the button is hidden. |
+| "They need to be online to receive a voice message" | Voice messages go over the direct connection like files; wait until the other person is online (their chat header shows *Online*) and try again. Your recording is kept meanwhile. |
 | "Too many attempts" at sign-in | The login throttle (5 failures per 15 minutes per IP and account) kicked in; wait and retry. |

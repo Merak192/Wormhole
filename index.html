@@ -4900,25 +4900,25 @@ const fileKeyCache = new Map();    // "peerId:alg" -> CryptoKey
    the server uses for the message archive (functions/_lib/friends.js). */
 const ENC_ALGS = ['A256GCM', 'A128GCM'];
 const encAlg = a => ENC_ALGS.includes(a) ? a : 'A256GCM';
-async function fileKeyFor(peerId, alg) {
+function fileKeyFor(peerId, alg) {
   alg = encAlg(alg);
   const ck = peerId + ':' + alg;
-  let key = fileKeyCache.get(ck);
-  if (key) return key;
-  // Make sure the shared pair key is loaded before importing it.
-  if (!keys.get(peerId)) await refreshFriendHistory(peerId);
-  const pair = keys.get(peerId);
-  if (!pair) throw new Error('pair key not available yet');
-  if (alg === 'A256GCM') {
-    key = await crypto.subtle.importKey('raw', b64dec(pair), { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
-  } else {
+  let pr = fileKeyCache.get(ck);          // a Promise<CryptoKey>: callers that arrive early share the same work
+  if (pr) return pr;
+  pr = (async () => {
+    // Make sure the shared pair key is loaded before importing it.
+    if (!keys.get(peerId)) await refreshFriendHistory(peerId);
+    const pair = keys.get(peerId);
+    if (!pair) throw new Error('pair key not available yet');
+    if (alg === 'A256GCM') return crypto.subtle.importKey('raw', b64dec(pair), { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
     const base = await crypto.subtle.importKey('raw', b64dec(pair), 'HKDF', false, ['deriveKey']);
-    key = await crypto.subtle.deriveKey(
+    return crypto.subtle.deriveKey(
       { name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(32), info: new TextEncoder().encode('wh-aes-128-gcm') },
       base, { name: 'AES-GCM', length: 128 }, false, ['encrypt', 'decrypt']);
-  }
-  fileKeyCache.set(ck, key);
-  return key;
+  })();
+  fileKeyCache.set(ck, pr);
+  pr.catch(() => { if (fileKeyCache.get(ck) === pr) fileKeyCache.delete(ck); });   // a failure is not cached
+  return pr;
 }
 
 /* ---- helpers: send a P2P control frame to a peer (target-scoped) ------- */
@@ -4940,24 +4940,31 @@ function offerFileToFriend(c, file, extra = {}) {
     alg: S.encryption,            // how the chunks of THIS file will be encrypted (fixed at offer time)
     ...(extra.voice ? { voice: extra.voice } : {}),   // voice message: { dur, peaks } (see VOICE MESSAGES)
   };
-  // Persist metadata now (status 'sending') so it survives a refresh mid-send.
-  void api('/api/files/meta', { uuid: c.friendId, ...offer, status: 'sending' });
-  fileXfer.set(offerId, { peerId: c.friendId, dir: 'send', offer, file, started: false, aborted: false });
-  // Show the file bubble in MY chat immediately (issue: it used to only appear
-  // in the right-panel file list). Status 'sending' + 0 progress; it advances
-  // as chunks stream and flips to 'sent' when the receiver confirms.
-  upsertFileRow(c.friendId, fileXfer.get(offerId), { status: 'sending', progress: 0 });
-  p2pControl(c.friendId, { kind: 'file-offer', offer });
+  const rec = { peerId: c.friendId, dir: 'send', offer, file, started: false, aborted: false, t0: Date.now(), pipelined: !!offer.voice };
+  fileXfer.set(offerId, rec);
+  p2pControl(c.friendId, { kind: 'file-offer', offer });          // the offer goes on the wire first, before any UI or network work
+  // Show the file bubble in MY chat immediately. Status 'sending' + 0 progress; it advances as chunks
+  // stream and flips to 'sent' when the last chunk is out.
+  upsertFileRow(c.friendId, rec, { status: 'sending', progress: 0 });
+  if (offer.voice) {
+    // A voice message is a message, not a file request: the receiver accepts it automatically, so don't wait
+    // for that answer. Chunks follow the offer on the same ordered channel, which saves a full round trip.
+    rec.started = true;
+    void streamFile(c.friendId, rec);
+  } else {
+    // Persist metadata now (status 'sending') so it survives a refresh mid-send.
+    void api('/api/files/meta', { uuid: c.friendId, ...offer, status: 'sending' });
+  }
 }
 
 /* Receiver taps Accept -> tell the sender to start. */
-function acceptFileOffer(peerId, offer) {
+function acceptFileOffer(peerId, offer, auto = false) {
   const rec = {
     offerId: offer.offerId, peerId, dir: 'recv', offer,
     received: 0, expected: offer.size, chunks: new Map(),
   };
   fileXfer.set(offer.offerId, rec);
-  p2pControl(peerId, { kind: 'file-accept', offerId: offer.offerId });
+  p2pControl(peerId, { kind: 'file-accept', offerId: offer.offerId, ...(auto ? { auto: true } : {}) });
   // Seed the "receiving" bubble so progress has somewhere to render.
   upsertFileRow(peerId, rec, { status: 'receiving', progress: 0 });
 }
@@ -4970,18 +4977,30 @@ function rejectFileOffer(peerId, offerId) {
 }
 
 /* ---- SENDER: begin streaming on accept --------------------------------- */
-async function handleFileAccept(peerId, offerId) {
+async function handleFileAccept(peerId, offerId, auto = false) {
   const rec = fileXfer.get(offerId);
-  if (!rec || rec.dir !== 'send' || rec.started || rec.aborted) return;
+  if (!rec || rec.dir !== 'send' || rec.aborted) return;
+  if (rec.started) {
+    // A pipelined voice message is already on its way: the receiver's automatic accept (auto) is just the echo.
+    // Only a LATE accept that is not automatic (an older client that asked its user) needs the data sent again.
+    if (!rec.pipelined || rec.resent || auto || Date.now() - rec.t0 < 1500) return;
+    rec.resent = true;
+  }
   rec.started = true;
+  await streamFile(peerId, rec);
+}
+
+/* Yield to the event loop without a timer: setTimeout is clamped to 4 ms when nested and to 1 s in background tabs. */
+const yieldTask = () => new Promise(res => { const ch = new MessageChannel(); ch.port1.onmessage = () => { ch.port1.close(); res(); }; ch.port2.postMessage(0); });
+
+async function streamFile(peerId, rec) {
   const { offer, file } = rec;
   const alg = encAlg(offer.alg);
   let key;
   try { key = await fileKeyFor(peerId, alg); }
-  catch (e) { console.warn('[wh file] sender: pair key not ready, cannot start:', e.message); return; }
+  catch (e) { console.warn('[wh file] sender: pair key not ready, cannot start:', e.message); rec.started = false; return; }
   const total = Math.max(1, Math.ceil(file.size / CHUNK));
-  let i = 0;
-  for (; i < total; i++) {
+  for (let i = 0; i < total; i++) {
     if (rec.aborted) break;
     const slice = file.slice(i * CHUNK, Math.min(file.size, (i + 1) * CHUNK));
     const nonce = crypto.getRandomValues(new Uint8Array(12));
@@ -4989,24 +5008,21 @@ async function handleFileAccept(peerId, offerId) {
       { name: 'AES-GCM', iv: nonce }, key, await slice.arrayBuffer()));
     const frame = new Uint8Array(12 + ct.length);
     frame.set(nonce, 0); frame.set(ct, 12);
-    await sendChunk(peerId, { kind: 'file-chunk', offerId, i, total, last: i + 1 === total, alg,
+    await sendChunk(peerId, { kind: 'file-chunk', offerId: offer.offerId, i, total, last: i + 1 === total, alg,
       data: b64enc(frame) });
     if (i === 0 || (i + 1) % 5 === 0 || i + 1 === total) {
       upsertFileRow(peerId, rec, { status: 'sending', progress: (i + 1) / total });
     }
-    await new Promise(r => setTimeout(r, 0));   // yield; keep UI + pings live
+    if (i % 4 === 3) await yieldTask();        // keep the UI and the pings live, without a timer per chunk
   }
   if (rec.aborted) return;
-  // Persist the finished content locally so I can re-view/download it later,
-  // AND hand the File (a Blob) to the message so MY bubble shows the same
-  // inline preview + Download button as the receiver's. A storage failure
-  // must NOT abort the transfer: catch it and still mark the file sent +
-  // show the in-memory preview (the Blob is live for this session either way).
-  try { await idbPut(offer.fileId, file); }
-  catch (e) { console.warn('[wh file] local save failed (still sending):', e.message); }
-  p2pControl(peerId, { kind: 'file-done', offerId, status: 'sent' });
+  // Done: tell the receiver and flip MY bubble to "sent" (with the same inline player / preview as theirs) right
+  // away. Saving a local copy for later re-viewing happens in the background; a storage failure must NOT
+  // affect the transfer (the Blob stays live for this session either way).
+  p2pControl(peerId, { kind: 'file-done', offerId: offer.offerId, status: 'sent' });
   upsertFileRow(peerId, rec, { status: 'sent', progress: 1, blob: file });
   void api('/api/files/meta', { uuid: peerId, ...offer, status: 'sent' });
+  idbPut(offer.fileId, file).catch(e => console.warn('[wh file] local save failed (still sent):', e.message));
 }
 
 /* Sender-side chunk send with a tiny retry (chunk drops only lose itself). */
@@ -5068,13 +5084,11 @@ async function finishFileReceive(rec) {
     upsertFileRow(rec.peerId, rec, { status: 'incomplete' });
     return;
   }
-  // Persist to IndexedDB so it survives a refresh; a storage failure must not
-  // block the in-session preview (the blob is already in memory).
-  try { await idbPut(rec.offer.fileId, blob); }
-  catch (e) { console.warn('[wh file] local save failed (preview still live):', e.message); }
-  // Store the blob on the in-memory message AND pass it to upsertFileRow so the
-  // bubble can paint the thumbnail/download affordance immediately.
+  // Store the blob on the in-memory message AND pass it to upsertFileRow so the bubble can paint the
+  // thumbnail / player immediately. Persisting to IndexedDB (so it survives a refresh) happens in the
+  // background: it must never delay, or break, what the person sees.
   upsertFileRow(rec.peerId, rec, { status: 'received', progress: 1, blob });
+  idbPut(rec.offer.fileId, blob).catch(e => console.warn('[wh file] local save failed (preview still live):', e.message));
   void api('/api/files/meta', { uuid: rec.peerId, fileId: rec.offer.fileId, name: rec.offer.name,
     type: rec.offer.type, size: rec.offer.size, at: rec.offer.at, status: 'received' });
 }
@@ -5106,7 +5120,8 @@ function handleFileOffer(peerId, offer) {
   if (vm) {
     offer.voice = vm;
     answeredOffers.add(offer.offerId);
-    acceptFileOffer(peerId, offer);
+    fileKeyFor(peerId, offer.alg).catch(() => {});        // warm the decryption key while the first chunk is still in flight
+    acceptFileOffer(peerId, offer, true);
     if (peerId !== state.active) patchRow(byId(peerId), { pulse: !byId(peerId)?.muted });
     notifyIncoming(byId(peerId), tr('Voice message'), 'offer-' + offer.offerId);
     return;
@@ -5367,8 +5382,9 @@ async function startVoice() {
   if (!c?.friend) return toast(tr('Open a conversation first'));
   if (!window.MediaRecorder || !navigator.mediaDevices?.getUserMedia) return toast(tr('Voice messages need a secure (https) connection and microphone support.'));
   voice.state = 'starting'; btnMic.disabled = true;
+  fileKeyFor(c.friendId, S.encryption).catch(() => {});   // prepare the encryption key now, while the person is still talking
   let stream;
-  try { stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } }); }
+  try { stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } }); }
   catch (e) {
     voice.state = 'idle'; btnMic.disabled = false;
     const n = e && e.name;
@@ -5377,7 +5393,7 @@ async function startVoice() {
   if (cur()?.id !== c.id) { stream.getTracks().forEach(t => t.stop()); voice.state = 'idle'; btnMic.disabled = false; return; }   // left the chat meanwhile
   const mime = pickMime();
   let rec;
-  try { rec = new MediaRecorder(stream, { ...(mime ? { mimeType: mime } : {}), audioBitsPerSecond: 32000 }); }
+  try { rec = new MediaRecorder(stream, { ...(mime ? { mimeType: mime } : {}), audioBitsPerSecond: 24000 }); }
   catch (e) { stream.getTracks().forEach(t => t.stop()); voice.state = 'idle'; btnMic.disabled = false; return toast(tr('Couldn’t start recording')); }
   Object.assign(voice, { peerId: c.id, stream, rec, chunks: [], levels: [], lvl: 0, discard: false, auto: false, blob: null, mime: rec.mimeType || mime || 'audio/webm' });
   rec.ondataavailable = e => { if (e.data && e.data.size) voice.chunks.push(e.data); };
@@ -5861,7 +5877,7 @@ function handlePeerControl(peerId, raw) {
       break;
     case 'file-accept':
       // Peer accepted MY pending offer -> start streaming encrypted chunks.
-      handleFileAccept(peerId, data.offerId);
+      handleFileAccept(peerId, data.offerId, data.auto === true);
       break;
     case 'file-reject':
       handleFileReject(peerId, data.offerId);
