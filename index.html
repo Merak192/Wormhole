@@ -2023,12 +2023,13 @@ html.theming, html.theming *, html.theming *::before, html.theming *::after {
    VOICE MESSAGES — recorder bar (replaces the composer) + voice bubble
    ========================================================================== */
 .attach.mic { margin-right: -4px; }
+.attach.mic.busy { color: var(--accent); animation: recPulse 0.9s ease-in-out infinite; }
 :root[dir="rtl"] .attach.mic { margin-right: 0; margin-left: -4px; }
 .composer-box.rec-on > :not(.rec) { display: none; }
 .composer-box.rec-on { align-items: center; padding: 6px; }
-.rec { display: none; flex: 1; align-items: center; gap: 10px; min-width: 0; }
+.rec { display: none; flex: 1; align-items: center; gap: 10px; min-width: 0; min-height: 36px; }
 .composer-box.rec-on .rec { display: flex; animation: fadeUp var(--t-base) var(--ease); }
-.rec-btn { width: 36px; height: 36px; border-radius: 12px; flex: none; display: grid; place-items: center; transition: transform 360ms var(--spring), background var(--t-fast) var(--ease), color var(--t-fast) var(--ease); }
+.rec-btn { width: 30px; height: 30px; border-radius: 10px; flex: none; display: grid; place-items: center; transition: transform 360ms var(--spring), background var(--t-fast) var(--ease), color var(--t-fast) var(--ease); }
 .rec-btn:active { transform: scale(0.94); transition-duration: 70ms; }
 .rec-cancel { color: var(--text-2); }
 .rec-cancel:hover { color: var(--danger); background: var(--hover); }
@@ -2856,7 +2857,7 @@ html.theming, html.theming *, html.theming *::before, html.theming *::after {
         <button class="send" id="btnSend" aria-label="Send message" disabled data-ic="arrowUp" data-size="18"></button>
         <!-- Voice recorder: replaces the composer while recording / reviewing -->
         <div class="rec" id="recBar" role="group" aria-label="Recording">
-          <button class="rec-btn rec-cancel" id="recCancel" type="button" aria-label="Cancel recording" data-ic="x" data-size="18"></button>
+          <button class="rec-btn rec-cancel" id="recCancel" type="button" aria-label="Cancel recording" data-ic="x" data-size="16"></button>
           <button class="rec-btn rec-play" id="recPlay" type="button"></button>
           <div class="rec-wave" id="recWave" aria-hidden="true"></div>
           <span class="rec-time" id="recTime">0:00</span>
@@ -5300,7 +5301,7 @@ const composerBox = $('#composerBox'), btnMic = $('#btnMic'), recBar = $('#recBa
       recTime = $('#recTime'), recMain = $('#recMain'), recCancel = $('#recCancel'), recPlay = $('#recPlay');
 const voice = { state: 'idle', peerId: null, stream: null, rec: null, ctx: null, analyser: null, buf: null, chunks: [],
   levels: [], lvl: 0, t0: 0, elapsed: 0, tick: 0, limit: 0, discard: false, auto: false, blob: null, mime: '', dur: 0, peaks: [],
-  audio: null, url: '', bars: [] };
+  audio: null, url: '', bars: [], token: 0, started: false, gotData: false, chunkSize: 0, watchdog: 0, revealT: 0 };
 const fmtClock = ms => { const s = Math.max(0, Math.round(ms / 1000)); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); };
 if (!window.MediaRecorder) btnMic.hidden = true;     // no recording support at all: no button
 
@@ -5343,81 +5344,128 @@ function showRecorder(mode) {
   const review = mode === 'review';
   composerBox.classList.add('rec-on');
   recBar.classList.toggle('review', review);
-  recMain.innerHTML = ic(review ? 'check' : 'stop', review ? 20 : 18);
+  recMain.innerHTML = ic(review ? 'check' : 'stop', review ? 17 : 16);
   recMain.setAttribute('aria-label', tr(review ? 'Send voice message' : 'Stop recording'));
   recMain.title = tr(review ? 'Send voice message' : 'Stop recording');
-  recPlay.innerHTML = ic('play', 16); recPlay.setAttribute('aria-label', tr('Play'));
+  recPlay.innerHTML = ic('play', 14); recPlay.setAttribute('aria-label', tr('Play'));
   recTime.classList.remove('warn');
   recTime.textContent = review ? fmtClock(voice.dur * 1000) : '0:00 / ' + fmtClock(VOICE_MAX_MS);
   if (review) paintReview(0);
 }
 function hideRecorder() { composerBox.classList.remove('rec-on'); recBar.classList.remove('review'); }
 function releaseMedia() {
-  clearInterval(voice.tick); clearTimeout(voice.limit);
+  clearInterval(voice.tick); clearTimeout(voice.limit); clearTimeout(voice.watchdog); clearTimeout(voice.revealT);
   if (voice.stream) voice.stream.getTracks().forEach(t => t.stop());
   if (voice.ctx) try { voice.ctx.close(); } catch (e) { /* ignore */ }
   voice.stream = null; voice.ctx = null; voice.analyser = null;
 }
 function resetVoice() {
+  voice.token++;                          // any start-up still in flight (permission prompt, opening the mic, late recorder events) ends here
   releaseMedia();
   if (voice.audio) { voice.audio.pause(); voice.audio = null; }
   if (voice.url) { URL.revokeObjectURL(voice.url); voice.url = ''; }
-  Object.assign(voice, { state: 'idle', peerId: null, rec: null, chunks: [], levels: [], lvl: 0, blob: null, discard: false, auto: false, peaks: [], dur: 0 });
-  hideRecorder(); btnMic.disabled = false;
+  Object.assign(voice, { state: 'idle', peerId: null, rec: null, chunks: [], levels: [], lvl: 0, blob: null, discard: false, auto: false,
+    peaks: [], dur: 0, started: false, gotData: false, chunkSize: 0 });
+  hideRecorder(); btnMic.disabled = false; btnMic.classList.remove('busy');
 }
 function cancelVoice({ notify = false } = {}) {
-  if (voice.state === 'recording' && voice.rec && voice.rec.state !== 'inactive') {
-    voice.discard = true; try { voice.rec.stop(); } catch (e) { resetVoice(); }     // onstop → resetVoice()
+  if (voice.rec && voice.rec.state !== 'inactive') {         // a recorder exists (starting or recording): stop it; onstop → resetVoice()
+    voice.discard = true; try { voice.rec.stop(); } catch (e) { resetVoice(); }
   } else resetVoice();
   if (notify) toast(tr('Recording discarded'));
+}
+function failStart(msg = 'Couldn’t start recording') {
+  const rec = voice.rec; resetVoice();
+  try { if (rec && rec.state !== 'inactive') rec.stop(); } catch (e) { /* ignore */ }
+  toast(tr(msg));
 }
 function pickMime() {
   for (const m of ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg;codecs=opus'])
     if (window.MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(m)) return m;
   return '';
 }
+/* The level meter's AudioContext is created INSIDE the click (so it is allowed to start, also on Safari) and
+   in parallel with the microphone opening, instead of after it. */
+function openMeter() {
+  try { const AC = window.AudioContext || window.webkitAudioContext; voice.ctx = new AC(); if (voice.ctx.resume) voice.ctx.resume().catch(() => {}); }
+  catch (e) { voice.ctx = null; }
+}
+function attachMeter(stream) {
+  if (!voice.ctx) return;
+  try {
+    const src = voice.ctx.createMediaStreamSource(stream);
+    voice.analyser = voice.ctx.createAnalyser(); voice.analyser.fftSize = 512; src.connect(voice.analyser);
+    voice.buf = new Uint8Array(voice.analyser.fftSize);
+  } catch (e) { voice.analyser = null; }
+}
+/* The recording bar only appears once audio is REALLY being captured: the recorder has started AND has produced
+   its first chunk (and the level meter is running, or has had its chance). Before that the mic button pulses.
+   So whatever is said after the bar appears is in the recording, and the timer starts at the true start. */
+function revealWhenLive(token) {
+  if (token !== voice.token || voice.state !== 'starting' || !voice.started || !voice.gotData) return;
+  const meterOk = !voice.ctx || voice.ctx.state === 'running' || performance.now() - voice.t0 > 400;
+  if (!meterOk) { clearTimeout(voice.revealT); voice.revealT = setTimeout(() => revealWhenLive(token), 40); return; }
+  clearTimeout(voice.watchdog);
+  voice.state = 'recording'; btnMic.classList.remove('busy');
+  showRecorder('recording'); buildBars(); paintLive();         // build after showing: the dashes are sized from the visible width
+  voice.tick = setInterval(sampleVoice, 60);
+}
 async function startVoice() {
   const c = cur();
   if (voice.state !== 'idle') return;
   if (!c?.friend) return toast(tr('Open a conversation first'));
   if (!window.MediaRecorder || !navigator.mediaDevices?.getUserMedia) return toast(tr('Voice messages need a secure (https) connection and microphone support.'));
-  voice.state = 'starting'; btnMic.disabled = true;
-  fileKeyFor(c.friendId, S.encryption).catch(() => {});   // prepare the encryption key now, while the person is still talking
+  const token = ++voice.token;
+  voice.state = 'starting'; btnMic.disabled = true; btnMic.classList.add('busy');
+  // Everything slow starts right here, inside the click, and runs in parallel: open the microphone, create the
+  // level meter, prepare the encryption key. Raw capture (no echo-cancellation / noise-suppression): those filters
+  // need about a second to "learn" and can swallow the first words.
+  const gum = navigator.mediaDevices.getUserMedia({ audio: { channelCount: { ideal: 1 }, echoCancellation: false, noiseSuppression: false, autoGainControl: true } });
+  openMeter();
+  fileKeyFor(c.friendId, S.encryption).catch(() => {});
   let stream;
-  try { stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } }); }
+  try { stream = await gum; }
   catch (e) {
-    voice.state = 'idle'; btnMic.disabled = false;
+    if (token !== voice.token) return;
+    resetVoice();
     const n = e && e.name;
     return toast(tr(n === 'NotAllowedError' || n === 'SecurityError' ? 'Microphone access was denied' : n === 'NotFoundError' ? 'No microphone found' : 'Couldn’t start recording'));
   }
-  if (cur()?.id !== c.id) { stream.getTracks().forEach(t => t.stop()); voice.state = 'idle'; btnMic.disabled = false; return; }   // left the chat meanwhile
+  if (token !== voice.token || cur()?.id !== c.id) {            // cancelled, or left the chat, while the microphone was opening
+    stream.getTracks().forEach(t => t.stop());
+    if (token === voice.token) resetVoice();
+    return;
+  }
   const mime = pickMime();
   let rec;
   try { rec = new MediaRecorder(stream, { ...(mime ? { mimeType: mime } : {}), audioBitsPerSecond: 24000 }); }
-  catch (e) { stream.getTracks().forEach(t => t.stop()); voice.state = 'idle'; btnMic.disabled = false; return toast(tr('Couldn’t start recording')); }
-  Object.assign(voice, { peerId: c.id, stream, rec, chunks: [], levels: [], lvl: 0, discard: false, auto: false, blob: null, mime: rec.mimeType || mime || 'audio/webm' });
-  rec.ondataavailable = e => { if (e.data && e.data.size) voice.chunks.push(e.data); };
-  rec.onstop = onVoiceStopped;
-  try {                                                   // live level meter
-    const AC = window.AudioContext || window.webkitAudioContext;
-    voice.ctx = new AC(); const src = voice.ctx.createMediaStreamSource(stream);
-    voice.analyser = voice.ctx.createAnalyser(); voice.analyser.fftSize = 512; src.connect(voice.analyser);
-    voice.buf = new Uint8Array(voice.analyser.fftSize);
-  } catch (e) { voice.analyser = null; }
-  rec.start();
-  voice.t0 = performance.now(); voice.state = 'recording';
-  showRecorder('recording'); buildBars(); paintLive();     // build after showing: the dashes are sized from the visible width
-  voice.tick = setInterval(sampleVoice, 60);
-  voice.limit = setTimeout(() => { voice.auto = true; stopVoice(); }, VOICE_MAX_MS);   // hard 1-minute cap
+  catch (e) { stream.getTracks().forEach(t => t.stop()); resetVoice(); return toast(tr('Couldn’t start recording')); }
+  Object.assign(voice, { peerId: c.id, stream, rec, chunks: [], levels: [], lvl: 0, discard: false, auto: false, blob: null,
+    started: false, gotData: false, chunkSize: 0, mime: rec.mimeType || mime || 'audio/webm' });
+  rec.ondataavailable = e => {
+    if (e.data && e.data.size) { voice.chunks.push(e.data); voice.chunkSize = e.data.size; }
+    if (!voice.gotData) { voice.gotData = true; revealWhenLive(token); }
+  };
+  rec.onstart = () => {                                         // capture has begun: the clock and the 1-minute cap start HERE
+    if (token !== voice.token) return;
+    voice.t0 = performance.now(); voice.started = true;
+    voice.limit = setTimeout(() => { voice.auto = true; stopVoice(); }, VOICE_MAX_MS);
+    revealWhenLive(token);
+  };
+  rec.onerror = () => { if (token === voice.token && voice.state === 'starting') failStart(); };
+  rec.onstop = () => onVoiceStopped(token);
+  attachMeter(stream);
+  voice.watchdog = setTimeout(() => { if (token === voice.token && voice.state === 'starting') failStart(); }, 4000);
+  rec.start(100);      // 100 ms slices: the first one proves the recorder is producing audio; sizes also drive the dashes if the meter can't run
 }
 function sampleVoice() {
   const ms = performance.now() - voice.t0;
   let raw;
-  if (voice.analyser) {
+  if (voice.analyser && voice.ctx && voice.ctx.state === 'running') {
     voice.analyser.getByteTimeDomainData(voice.buf);
     let sum = 0; for (let i = 0; i < voice.buf.length; i++) { const x = (voice.buf[i] - 128) / 128; sum += x * x; }
-    raw = Math.min(1, Math.pow(Math.sqrt(sum / voice.buf.length) * 5, 0.8));
-  } else raw = 0.2 + 0.1 * Math.sin(ms / 160);
+    raw = Math.min(1, Math.pow(Math.sqrt(sum / voice.buf.length) * 7, 0.8));
+  } else raw = Math.max(0.08, Math.min(1, (voice.chunkSize - 90) / 500));   // meter unavailable: loudness from the encoded chunk size
   voice.lvl = Math.max(raw, voice.lvl * 0.72);          // quick attack, soft decay: the dashes "jump"
   voice.levels.push(voice.lvl);
   paintLive();
@@ -5431,7 +5479,8 @@ function stopVoice() {
   voice.state = 'stopping'; recMain.disabled = true;
   try { voice.rec.stop(); } catch (e) { resetVoice(); }
 }
-function onVoiceStopped() {
+function onVoiceStopped(token) {
+  if (token !== voice.token) return;                    // a stale event from a recording that was already torn down
   const discard = voice.discard, auto = voice.auto, dur = Math.min(VOICE_MAX_MS, voice.elapsed);
   releaseMedia();
   if (discard) return resetVoice();
@@ -5450,8 +5499,8 @@ function previewVoice() {
     const a = voice.audio = new Audio(voice.url);
     const paint = () => { const pr = Math.min(1, a.currentTime / (voice.dur || 1)); paintReview(pr); recTime.textContent = fmtClock((a.paused && !pr ? voice.dur : a.currentTime) * 1000); };
     a.addEventListener('timeupdate', paint);
-    a.addEventListener('play', () => { recPlay.innerHTML = ic('pause', 16); recPlay.setAttribute('aria-label', tr('Pause')); });
-    a.addEventListener('pause', () => { recPlay.innerHTML = ic('play', 16); recPlay.setAttribute('aria-label', tr('Play')); });
+    a.addEventListener('play', () => { recPlay.innerHTML = ic('pause', 14); recPlay.setAttribute('aria-label', tr('Pause')); });
+    a.addEventListener('pause', () => { recPlay.innerHTML = ic('play', 14); recPlay.setAttribute('aria-label', tr('Play')); });
     a.addEventListener('ended', () => { paintReview(0); recTime.textContent = fmtClock(voice.dur * 1000); });
   }
   const a = voice.audio; a.paused ? a.play().catch(() => {}) : a.pause();

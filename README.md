@@ -41,12 +41,15 @@ The big changes are a proper **settings dialog**, **six languages** and a choice
 - **Sidebar focus bar.** The marker next to the open chat now accelerates, cruises and settles, instead of jumping most of the way at once and then crawling. Its stretch effect is subtler.
 - **Settings animation.** Every row of an options pane fades in one after another, top to bottom.
 - **Faster sending.** A voice message now streams right behind its offer instead of waiting for the receiver's accept, which saves a full network round trip. The encryption key is prepared while you are still recording, "sent" and "received" no longer wait for the local database write (it happens in the background), chunk pacing no longer relies on timers that browsers throttle in background tabs, and recordings are mono at 24 kbps (about a quarter smaller). On a simulated link a voice message became playable about **45–50% sooner**. Regular files still wait for the receiver to accept, and large files are limited by bandwidth.
+- **Recorder controls.** The ✕, ▶, ■ and ✓ buttons of the voice recorder are smaller (30 px) so they sit in proportion with the waveform; the composer keeps its height while recording.
 - **Conversation list.** The preview and time now update when a file or voice message arrives or is sent (they used to wait for the next text message).
 - **Accessibility.** The settings sections are a proper tab list (arrow keys, Home / End), Esc closes the dialog and returns focus, and the page sets `lang` and `dir` for screen readers. Message text picks its own direction, so mixed-language chats read correctly.
 
 ### Fixed
 
 - **Clearing a chat now also clears its Shared files.** Before, the files stayed listed after *Clear conversation*. Now the list follows the chat and only shows files that are still part of it. It works per account, like messages: the other person keeps theirs until they clear too, and once both have, the file records are deleted. Files still being transferred stay listed, and files shared after a clear show up normally.
+
+- **Voice recording starts when the bar says it does.** The recording bar now appears only once the recorder has really started and produced audio; until then the microphone button pulses. The clock and the 1-minute limit start at that moment. The microphone, the level meter and the encryption key are opened in parallel inside the click, and the browser's echo-cancellation and noise-suppression (whose warm-up could swallow the first words) are off, so recordings are raw.
 
 ### Under the hood
 
@@ -181,7 +184,7 @@ npm run dev           # wrangler pages dev . --kv WORM_HOLE   (local KV, no clou
 
 **Send files.** Use the paperclip, drag a file onto the chat, or paste from the clipboard. The other person gets an *Accept / Decline* card; nothing is transferred until they accept. Images open in a viewer with zoom and arrow-key navigation; videos and audio play inline.
 
-**Send a voice message.** Tap the microphone button (browsers ask for microphone permission the first time, and need https or localhost). The typing bar becomes a recorder: **✕** cancels, the dashes in the middle jump with your voice, the timer counts toward the **1:00** limit (it stops by itself there), and the **■** stops. Then you can press **▶** to listen, **✕** to throw it away, or **✓** to send. Voice messages travel peer to peer like files, so the other person has to be online and connected; otherwise you get a notice and your recording is kept. The receiver accepts them automatically, and they play in the chat with a waveform player. Leaving the chat while recording discards the recording.
+**Send a voice message.** Tap the microphone button (browsers ask for microphone permission the first time, and need https or localhost). The button pulses while the microphone opens, then the typing bar becomes a recorder: **✕** cancels, the dashes in the middle jump with your voice, the timer counts toward the **1:00** limit (it stops by itself there), and the **■** stops. Then you can press **▶** to listen, **✕** to throw it away, or **✓** to send. Voice messages travel peer to peer like files, so the other person has to be online and connected; otherwise you get a notice and your recording is kept. The receiver accepts them automatically, and they play in the chat with a waveform player. Leaving the chat while recording discards the recording.
 
 **Contact panel.** Mute notifications, search the chat, see the ID and local time of the other person, and browse *Shared files*.
 
