@@ -2026,35 +2026,42 @@ html.theming, html.theming *, html.theming *::before, html.theming *::after {
 .attach.mic.busy { color: var(--accent); animation: recPulse 0.9s ease-in-out infinite; }
 :root[dir="rtl"] .attach.mic { margin-right: 0; margin-left: -4px; }
 .composer-box.rec-on > :not(.rec) { display: none; }
-.composer-box.rec-on { align-items: center; padding: 6px; }
-.rec { display: none; flex: 1; align-items: center; gap: 10px; min-width: 0; min-height: 36px; }
+.composer-box.rec-on { align-items: center; }       /* same padding as the normal composer, so the buttons below land on the Send / attach buttons */
+.rec { display: none; flex: 1; align-items: center; gap: 8px; min-width: 0; min-height: 36px; }
 .composer-box.rec-on .rec { display: flex; animation: fadeUp var(--t-base) var(--ease); }
-.rec-btn { width: 30px; height: 30px; border-radius: 10px; flex: none; display: grid; place-items: center; transition: transform 360ms var(--spring), background var(--t-fast) var(--ease), color var(--t-fast) var(--ease); }
+/* ✕ and ■ / ✓ are centred exactly on the attach and Send buttons (36 px slots, 32 px buttons) */
+.rec-btn { width: 32px; height: 32px; margin: 0 2px; border-radius: 11px; flex: none; display: grid; place-items: center; transition: transform 360ms var(--spring), background var(--t-fast) var(--ease), color var(--t-fast) var(--ease); }
 .rec-btn:active { transform: scale(0.94); transition-duration: 70ms; }
 .rec-cancel { color: var(--text-2); }
 .rec-cancel:hover { color: var(--danger); background: var(--hover); }
 .rec-main { background: var(--accent); color: var(--on-accent); }
-.rec-play { display: none; border-radius: 50%; background: var(--sunken); color: var(--text); }
-.rec-play:hover { background: var(--line); }
+/* The middle part: bare while recording, a rounded player (like the voice bubble) once there is something to review */
+.rec-mid { flex: 1; min-width: 0; height: 36px; display: flex; align-items: center; gap: 10px; border-radius: 18px; transition: background var(--t-base) var(--ease), padding var(--t-base) var(--ease); }
+.rec.review .rec-mid { background: var(--accent-soft); padding: 0 14px 0 4px; }
+:root[dir="rtl"] .rec.review .rec-mid { padding: 0 4px 0 14px; }
+.rec-play { display: none; width: 28px; height: 28px; border-radius: 50%; flex: none; place-items: center; background: var(--accent); color: var(--on-accent); transition: transform 360ms var(--spring), background var(--t-fast) var(--ease); }
+.rec-play:active { transform: scale(0.92); transition-duration: 70ms; }
 .rec.review .rec-play { display: grid; }
 .rec-wave {
   flex: 1; min-width: 0; height: 36px; display: flex; align-items: center; gap: 3px; direction: ltr; overflow: hidden;
   -webkit-mask-image: linear-gradient(90deg, transparent 0, #000 14%); mask-image: linear-gradient(90deg, transparent 0, #000 14%);
 }
-.rec.review .rec-wave { -webkit-mask-image: none; mask-image: none; }
 .rec-wave i {
   flex: 1 1 0; min-width: 2px; max-width: 4px; height: 100%; border-radius: 2px; background: var(--accent);
-  transform: scaleY(var(--v, 0.1)); transition: transform 90ms linear, background var(--t-fast) var(--ease);
+  transform: scaleY(var(--v, 0.1)); transition: transform 90ms linear, opacity 140ms linear;
 }
-.rec.review .rec-wave i { background: var(--text-3); opacity: 0.4; transition-duration: 160ms; }
-.rec.review .rec-wave i.on { background: var(--accent); opacity: 1; }
+/* Review: a smooth, evenly spaced waveform of the actual recording; the played part fills with colour */
+.rec.review .rec-wave { height: 26px; gap: 0; justify-content: space-between; -webkit-mask-image: none; mask-image: none; }
+.rec.review .rec-wave i { flex: none; width: 3px; min-width: 3px; max-width: 3px; opacity: 0.3; transition: opacity 120ms linear; animation: barIn 460ms var(--ease) backwards; animation-delay: calc(var(--i, 0) * 7ms); }
+.rec.review .rec-wave i.on { opacity: 1; }
+@keyframes barIn { from { transform: scaleY(0.04); opacity: 0; } }
 .rec-time { flex: none; min-width: 5.6em; text-align: center; direction: ltr; unicode-bidi: isolate; font-size: calc(13px * var(--ts, 1)); font-variant-numeric: tabular-nums; color: var(--text-2); white-space: nowrap; }
 .rec:not(.review) .rec-time::before {
   content: ""; display: inline-block; width: 7px; height: 7px; margin-inline-end: 7px; border-radius: 50%; background: var(--danger);
   animation: recPulse 1.2s ease-in-out infinite;
 }
 .rec-time.warn { color: var(--danger); }
-.rec.review .rec-time { min-width: 2.8em; }
+.rec.review .rec-time { min-width: 0; color: var(--accent); font-weight: 500; }
 @keyframes recPulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.35; transform: scale(0.8); } }
 
 /* Voice bubble: play button, waveform that fills as it plays, duration */
@@ -2858,9 +2865,11 @@ html.theming, html.theming *, html.theming *::before, html.theming *::after {
         <!-- Voice recorder: replaces the composer while recording / reviewing -->
         <div class="rec" id="recBar" role="group" aria-label="Recording">
           <button class="rec-btn rec-cancel" id="recCancel" type="button" aria-label="Cancel recording" data-ic="x" data-size="16"></button>
-          <button class="rec-btn rec-play" id="recPlay" type="button"></button>
-          <div class="rec-wave" id="recWave" aria-hidden="true"></div>
-          <span class="rec-time" id="recTime">0:00</span>
+          <div class="rec-mid" id="recMid">
+            <button class="rec-play" id="recPlay" type="button"></button>
+            <div class="rec-wave" id="recWave" aria-hidden="true"></div>
+            <span class="rec-time" id="recTime">0:00</span>
+          </div>
           <button class="rec-btn rec-main" id="recMain" type="button"></button>
         </div>
       </div>
@@ -5336,8 +5345,19 @@ function paintLive() {
   const L = voice.levels, n = voice.bars.length, off = L.length - n;
   voice.bars.forEach((b, i) => { const v = off + i >= 0 ? L[off + i] : 0; b.style.setProperty('--v', Math.max(0.1, v).toFixed(3)); });
 }
+/* Review: resample the real recording to exactly as many bars as fit (no stair-steps from stretching 40 values), then smooth it a little. */
+function buildReviewBars() {
+  const n = Math.max(24, Math.min(110, Math.floor(recWave.clientWidth / 5)));
+  recWave.innerHTML = '<i></i>'.repeat(n);
+  voice.bars = [...recWave.children];
+  voice.bars.forEach((b, i) => b.style.setProperty('--i', i));
+  const raw = peaksFrom(voice.levels, n);
+  const sm = raw.map((v, i) => (raw[Math.max(0, i - 1)] + 2 * v + raw[Math.min(n - 1, i + 1)]) / 4);
+  const top = Math.max(...sm, 1);
+  voice.shown = sm.map(v => Math.max(14, Math.round(v / top * 100)));
+}
 function paintReview(progress = 0) {
-  const n = voice.bars.length, P = voice.peaks;
+  const n = voice.bars.length, P = voice.shown || voice.peaks;
   voice.bars.forEach((b, i) => { b.style.setProperty('--v', (Math.max(12, P[Math.floor(i * P.length / n)] || 12) / 100).toFixed(3)); b.classList.toggle('on', i < Math.round(progress * n)); });
 }
 function showRecorder(mode) {
@@ -5350,7 +5370,7 @@ function showRecorder(mode) {
   recPlay.innerHTML = ic('play', 14); recPlay.setAttribute('aria-label', tr('Play'));
   recTime.classList.remove('warn');
   recTime.textContent = review ? fmtClock(voice.dur * 1000) : '0:00 / ' + fmtClock(VOICE_MAX_MS);
-  if (review) paintReview(0);
+  if (review) { buildReviewBars(); paintReview(0); }
 }
 function hideRecorder() { composerBox.classList.remove('rec-on'); recBar.classList.remove('review'); }
 function releaseMedia() {
@@ -5365,7 +5385,7 @@ function resetVoice() {
   if (voice.audio) { voice.audio.pause(); voice.audio = null; }
   if (voice.url) { URL.revokeObjectURL(voice.url); voice.url = ''; }
   Object.assign(voice, { state: 'idle', peerId: null, rec: null, chunks: [], levels: [], lvl: 0, blob: null, discard: false, auto: false,
-    peaks: [], dur: 0, started: false, gotData: false, chunkSize: 0 });
+    peaks: [], shown: null, dur: 0, started: false, gotData: false, chunkSize: 0 });
   hideRecorder(); btnMic.disabled = false; btnMic.classList.remove('busy');
 }
 function cancelVoice({ notify = false } = {}) {
