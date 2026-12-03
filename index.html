@@ -5416,19 +5416,20 @@ function openMeter() {
    a small chain:  mic -> compressor (lifts quiet speech, tames loud) -> makeup gain -> limiter (no clipping)
    -> MediaStreamDestination, and THAT stream is what MediaRecorder records. The level meter reads the same
    processed signal. Returns the stream to record (the raw mic stream if the audio graph can't be built). */
-const VOICE_GAIN = 5;       // ~ +14 dB of makeup gain after the compressor; raise for even louder, lower if noisy
+const VOICE_GAIN = 6;       // fixed from the first sample (browser AGC is OFF: it ramps up slowly and amplifies noise). ~ +15 dB of makeup gain after the compressor; raise for even louder, lower if noisy
 function attachMeter(stream) {
   if (!voice.ctx || voice.ctx.state === 'closed') return stream;
   try {
     const ctx = voice.ctx;
     const src = ctx.createMediaStreamSource(stream);
     const comp = ctx.createDynamicsCompressor();       // lift: everything above -55 dB is squeezed 6:1
-    comp.threshold.value = -55; comp.knee.value = 30; comp.ratio.value = 6; comp.attack.value = 0.003; comp.release.value = 0.25;
+    comp.threshold.value = -50; comp.knee.value = 30; comp.ratio.value = 6; comp.attack.value = 0.003; comp.release.value = 0.25;
     const gain = ctx.createGain(); gain.gain.value = VOICE_GAIN;
     const lim = ctx.createDynamicsCompressor();        // brick-wall-ish limiter so the boost never clips
     lim.threshold.value = -2; lim.knee.value = 0; lim.ratio.value = 20; lim.attack.value = 0.001; lim.release.value = 0.1;
     const dest = ctx.createMediaStreamDestination();
-    src.connect(comp); comp.connect(gain); gain.connect(lim); lim.connect(dest);
+    const hp = ctx.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = 90; hp.Q.value = 0.7;   // cuts rumble / hum before it is boosted
+    src.connect(hp); hp.connect(comp); comp.connect(gain); gain.connect(lim); lim.connect(dest);
     voice.analyser = ctx.createAnalyser(); voice.analyser.fftSize = 512; lim.connect(voice.analyser);
     voice.buf = new Uint8Array(voice.analyser.fftSize);
     return dest.stream;
@@ -5454,9 +5455,9 @@ async function startVoice() {
   const token = ++voice.token;
   voice.state = 'starting'; btnMic.disabled = true; btnMic.classList.add('busy');
   // Everything slow starts right here, inside the click, and runs in parallel: open the microphone, create the
-  // level meter, prepare the encryption key. Raw capture (no echo-cancellation / noise-suppression): those filters
-  // need about a second to "learn" and can swallow the first words.
-  const gum = navigator.mediaDevices.getUserMedia({ audio: { channelCount: { ideal: 1 }, echoCancellation: false, noiseSuppression: false, autoGainControl: true } });
+  // level meter, prepare the encryption key. No echo-cancellation and no browser auto-gain (it ramps up slowly: weak first seconds, and it amplifies
+  // noise); the browser's noise suppression is on, and loudness comes from the fixed gain chain in attachMeter().
+  const gum = navigator.mediaDevices.getUserMedia({ audio: { channelCount: { ideal: 1 }, echoCancellation: false, noiseSuppression: true, autoGainControl: false } });
   openMeter();
   fileKeyFor(c.friendId, S.encryption).catch(() => {});
   let stream;
