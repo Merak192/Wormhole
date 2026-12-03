@@ -5376,8 +5376,9 @@ function hideRecorder() { composerBox.classList.remove('rec-on'); recBar.classLi
 function releaseMedia() {
   clearInterval(voice.tick); clearTimeout(voice.limit); clearTimeout(voice.watchdog); clearTimeout(voice.revealT);
   if (voice.stream) voice.stream.getTracks().forEach(t => t.stop());
+  if (voice.mic && voice.mic !== voice.stream) voice.mic.getTracks().forEach(t => t.stop());
   if (voice.ctx) try { voice.ctx.close(); } catch (e) { /* ignore */ }
-  voice.stream = null; voice.ctx = null; voice.analyser = null;
+  voice.stream = null; voice.mic = null; voice.ctx = null; voice.analyser = null;
 }
 function resetVoice() {
   voice.token++;                          // any start-up still in flight (permission prompt, opening the mic, late recorder events) ends here
@@ -5410,13 +5411,28 @@ function openMeter() {
   try { const AC = window.AudioContext || window.webkitAudioContext; voice.ctx = new AC(); if (voice.ctx.resume) voice.ctx.resume().catch(() => {}); }
   catch (e) { voice.ctx = null; }
 }
+/* LOUDNESS. A raw microphone track is quiet (typical speech peaks at -30..-20 dBFS), and autoGainControl is
+   ignored on Safari/iOS and weak elsewhere: that is why you had to shout. So the recorded audio goes through
+   a small chain:  mic -> compressor (lifts quiet speech, tames loud) -> makeup gain -> limiter (no clipping)
+   -> MediaStreamDestination, and THAT stream is what MediaRecorder records. The level meter reads the same
+   processed signal. Returns the stream to record (the raw mic stream if the audio graph can't be built). */
+const VOICE_GAIN = 5;       // ~ +14 dB of makeup gain after the compressor; raise for even louder, lower if noisy
 function attachMeter(stream) {
-  if (!voice.ctx) return;
+  if (!voice.ctx || voice.ctx.state === 'closed') return stream;
   try {
-    const src = voice.ctx.createMediaStreamSource(stream);
-    voice.analyser = voice.ctx.createAnalyser(); voice.analyser.fftSize = 512; src.connect(voice.analyser);
+    const ctx = voice.ctx;
+    const src = ctx.createMediaStreamSource(stream);
+    const comp = ctx.createDynamicsCompressor();       // lift: everything above -55 dB is squeezed 6:1
+    comp.threshold.value = -55; comp.knee.value = 30; comp.ratio.value = 6; comp.attack.value = 0.003; comp.release.value = 0.25;
+    const gain = ctx.createGain(); gain.gain.value = VOICE_GAIN;
+    const lim = ctx.createDynamicsCompressor();        // brick-wall-ish limiter so the boost never clips
+    lim.threshold.value = -2; lim.knee.value = 0; lim.ratio.value = 20; lim.attack.value = 0.001; lim.release.value = 0.1;
+    const dest = ctx.createMediaStreamDestination();
+    src.connect(comp); comp.connect(gain); gain.connect(lim); lim.connect(dest);
+    voice.analyser = ctx.createAnalyser(); voice.analyser.fftSize = 512; lim.connect(voice.analyser);
     voice.buf = new Uint8Array(voice.analyser.fftSize);
-  } catch (e) { voice.analyser = null; }
+    return dest.stream;
+  } catch (e) { voice.analyser = null; return stream; }
 }
 /* The recording bar only appears once audio is REALLY being captured: the recorder has started AND has produced
    its first chunk (and the level meter is running, or has had its chance). Before that the mic button pulses.
@@ -5456,11 +5472,15 @@ async function startVoice() {
     if (token === voice.token) resetVoice();
     return;
   }
+  // The processed stream only carries audio while the AudioContext is running: if it can't start, record the raw mic.
+  if (voice.ctx && voice.ctx.state !== 'running') await Promise.race([voice.ctx.resume().catch(() => {}), new Promise(r => setTimeout(r, 500))]);
+  if (token !== voice.token) { stream.getTracks().forEach(t => t.stop()); return; }
+  const recStream = voice.ctx && voice.ctx.state === 'running' ? attachMeter(stream) : stream;
   const mime = pickMime();
   let rec;
-  try { rec = new MediaRecorder(stream, { ...(mime ? { mimeType: mime } : {}), audioBitsPerSecond: 24000 }); }
+  try { rec = new MediaRecorder(recStream, { ...(mime ? { mimeType: mime } : {}), audioBitsPerSecond: 24000 }); }
   catch (e) { stream.getTracks().forEach(t => t.stop()); resetVoice(); return toast(tr('Couldn’t start recording')); }
-  Object.assign(voice, { peerId: c.id, stream, rec, chunks: [], levels: [], lvl: 0, discard: false, auto: false, blob: null,
+  Object.assign(voice, { peerId: c.id, stream: recStream, mic: stream, rec, chunks: [], levels: [], lvl: 0, discard: false, auto: false, blob: null,
     started: false, gotData: false, chunkSize: 0, mime: rec.mimeType || mime || 'audio/webm' });
   rec.ondataavailable = e => {
     if (e.data && e.data.size) { voice.chunks.push(e.data); voice.chunkSize = e.data.size; }
@@ -5474,7 +5494,6 @@ async function startVoice() {
   };
   rec.onerror = () => { if (token === voice.token && voice.state === 'starting') failStart(); };
   rec.onstop = () => onVoiceStopped(token);
-  attachMeter(stream);
   voice.watchdog = setTimeout(() => { if (token === voice.token && voice.state === 'starting') failStart(); }, 4000);
   rec.start(100);      // 100 ms slices: the first one proves the recorder is producing audio; sizes also drive the dashes if the meter can't run
 }
@@ -5484,7 +5503,7 @@ function sampleVoice() {
   if (voice.analyser && voice.ctx && voice.ctx.state === 'running') {
     voice.analyser.getByteTimeDomainData(voice.buf);
     let sum = 0; for (let i = 0; i < voice.buf.length; i++) { const x = (voice.buf[i] - 128) / 128; sum += x * x; }
-    raw = Math.min(1, Math.pow(Math.sqrt(sum / voice.buf.length) * 7, 0.8));
+    raw = Math.min(1, Math.pow(Math.sqrt(sum / voice.buf.length) * 3, 0.8));
   } else raw = Math.max(0.08, Math.min(1, (voice.chunkSize - 90) / 500));   // meter unavailable: loudness from the encoded chunk size
   voice.lvl = Math.max(raw, voice.lvl * 0.72);          // quick attack, soft decay: the dashes "jump"
   voice.levels.push(voice.lvl);
