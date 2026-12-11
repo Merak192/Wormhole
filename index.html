@@ -5421,7 +5421,7 @@ function openMeter() {
    Every 25 ms the input level is measured and the gain is steered so speech lands around -18 dBFS: quickly down
    when it is too loud, quickly up when speech is too quiet, and frozen/slowly relaxed during silence so room
    noise is never pumped up. It starts high, so the very first words are already loud. */
-const AGC = { start: 4, min: 1, max: 40, target: 0.12, gate: 0.0025, rest: 8 };
+const AGC = { start: 4, min: 1, max: 100, target: 0.12, gate: 0.0003, rest: 8 };
 function attachMeter(stream) {
   if (!voice.ctx || voice.ctx.state === 'closed') return stream;
   try {
@@ -5439,13 +5439,15 @@ function attachMeter(stream) {
     voice.analyser = ctx.createAnalyser(); voice.analyser.fftSize = 512; lim.connect(voice.analyser);
     voice.buf = new Uint8Array(voice.analyser.fftSize);
     voice.swapMic = ns => { try { src.disconnect(); } catch (e) { /* ignore */ } src = ctx.createMediaStreamSource(ns); src.connect(hp); };
-    const ib = new Uint8Array(inAn.fftSize); let g = AGC.start, nf = 0;     // nf = running estimate of the room-noise level
+    const ib = new Float32Array(inAn.fftSize); let g = AGC.start, nf = 0;     // FLOAT samples: the 8-bit analyser can't see anything below about -42 dB     // nf = running estimate of the room-noise level
     clearInterval(voice.agc);
     voice.agc = setInterval(() => {
       if (ctx.state !== 'running') return;
-      inAn.getByteTimeDomainData(ib);
-      let sum = 0; for (let k = 0; k < ib.length; k++) { const x = (ib[k] - 128) / 128; sum += x * x; }
+      inAn.getFloatTimeDomainData(ib);
+      let sum = 0; for (let k = 0; k < ib.length; k++) sum += ib[k] * ib[k];
       const rms = Math.sqrt(sum / ib.length);
+      voice.inRms = rms;
+      if (rms < 1e-5) { if (voice.dbg && performance.now() - voice.dbg.t < 6000 && ++voice.dbg.n % 10 === 0) voice.dbg.lv.push('0'); return; }   // mic still delivers digital silence: nothing to measure yet
       nf = nf === 0 ? rms : rms < nf ? nf * 0.8 + rms * 0.2 : nf * 1.0015;  // follows quiet moments down fast, creeps up slowly
       const speech = rms > Math.max(AGC.gate, nf * 2.2);                     // clearly above the noise floor (about +7 dB) = voice
       if (speech) {
@@ -5502,6 +5504,7 @@ async function startVoice() {
   const recStream = voice.ctx && voice.ctx.state === 'running' ? attachMeter(stream) : stream;
   // The browser/macOS can restart the mic right after it opens (the menu-bar mic icon blinks) and the first
   // moments are then very quiet. Watch the track and only start recording once it has been stable for a while.
+  voice.inRms = 0;
   const dbg = voice.dbg = { t: performance.now(), n: 0, lv: [], ev: [] };
   let lastEvt = performance.now();
   const track = stream.getAudioTracks()[0];
@@ -5521,7 +5524,8 @@ async function startVoice() {
   }
   for (let w = 0; w < 30; w++) {                              // up to 3 s
     const now = performance.now();
-    if (now - dbg.t >= 700 && now - lastEvt >= 600 && !(track && track.muted)) break;
+    if (voice.inRms > 1e-5 && !dbg.live) { dbg.live = now; }
+    if (dbg.live && now - dbg.live >= 300 && now - lastEvt >= 600 && !(track && track.muted)) break;
     await new Promise(r => setTimeout(r, 100));
     if (token !== voice.token) return;
   }
