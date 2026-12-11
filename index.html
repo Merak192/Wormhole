@@ -5421,7 +5421,7 @@ function openMeter() {
    Every 25 ms the input level is measured and the gain is steered so speech lands around -18 dBFS: quickly down
    when it is too loud, quickly up when speech is too quiet, and frozen/slowly relaxed during silence so room
    noise is never pumped up. It starts high, so the very first words are already loud. */
-const AGC = { start: 12, min: 1, max: 40, target: 0.12, gate: 0.0025, rest: 8 };
+const AGC = { start: 4, min: 1, max: 40, target: 0.12, gate: 0.0025, rest: 8 };
 function attachMeter(stream) {
   if (!voice.ctx || voice.ctx.state === 'closed') return stream;
   try {
@@ -5439,19 +5439,21 @@ function attachMeter(stream) {
     voice.analyser = ctx.createAnalyser(); voice.analyser.fftSize = 512; lim.connect(voice.analyser);
     voice.buf = new Uint8Array(voice.analyser.fftSize);
     voice.swapMic = ns => { try { src.disconnect(); } catch (e) { /* ignore */ } src = ctx.createMediaStreamSource(ns); src.connect(hp); };
-    const ib = new Uint8Array(inAn.fftSize); let g = AGC.start;
+    const ib = new Uint8Array(inAn.fftSize); let g = AGC.start, nf = 0;     // nf = running estimate of the room-noise level
     clearInterval(voice.agc);
     voice.agc = setInterval(() => {
       if (ctx.state !== 'running') return;
       inAn.getByteTimeDomainData(ib);
       let sum = 0; for (let k = 0; k < ib.length; k++) { const x = (ib[k] - 128) / 128; sum += x * x; }
       const rms = Math.sqrt(sum / ib.length);
-      if (voice.dbg && performance.now() - voice.dbg.t < 6000 && ++voice.dbg.n % 10 === 0) voice.dbg.lv.push(Math.round(20 * Math.log10(rms + 1e-5)));
-      if (rms > AGC.gate) {                                             // speech (or loud noise): steer toward the target
+      nf = nf === 0 ? rms : rms < nf ? nf * 0.8 + rms * 0.2 : nf * 1.0015;  // follows quiet moments down fast, creeps up slowly
+      const speech = rms > Math.max(AGC.gate, nf * 2.2);                     // clearly above the noise floor (about +7 dB) = voice
+      if (speech) {
         const want = Math.max(AGC.min, Math.min(AGC.max, AGC.target / rms));
-        g += (want - g) * (want < g ? 0.5 : 0.18);                      // fast down, fast-ish up
-      } else g += (Math.min(g, AGC.rest) - g) * 0.02;                   // silence: never rise, drift down to a safe level
+        g += (want - g) * (want < g ? 0.5 : 0.18);                           // fast down, fast-ish up
+      } else g += (Math.min(g, Math.max(AGC.min, Math.min(AGC.rest, 0.02 / Math.max(nf, 1e-4)))) - g) * 0.05;   // noise only: never rise; settle where noise stays under -34 dBFS
       gain.gain.setTargetAtTime(g, ctx.currentTime, 0.015);
+      if (voice.dbg && performance.now() - voice.dbg.t < 6000 && ++voice.dbg.n % 10 === 0) voice.dbg.lv.push(Math.round(20 * Math.log10(rms + 1e-5)) + '/' + Math.round(20 * Math.log10(g)) + (speech ? 'S' : ''));
     }, 25);
     return dest.stream;
   } catch (e) { voice.analyser = null; return stream; }
@@ -5576,7 +5578,7 @@ function onVoiceStopped(token) {
   if (dur < VOICE_MIN_MS || blob.size < 300) { resetVoice(); return toast(tr('Recording is too short')); }
   voice.blob = blob; voice.dur = Math.round(dur / 100) / 10; voice.peaks = peaksFrom(voice.levels, VOICE_BARS);
   voice.state = 'review'; showRecorder('review');
-  if (voice.dbg) toast('Mic debug · input dB per 0.25s: ' + voice.dbg.lv.slice(0, 16).join(' ') + ' · events: ' + (voice.dbg.ev.join(',') || 'none'), 12000);
+  if (voice.dbg) toast('Mic debug · input dB / gain dB per 0.25s (S = voice detected): ' + voice.dbg.lv.slice(0, 16).join(' ') + ' · events: ' + (voice.dbg.ev.join(',') || 'none'), 12000);
   if (auto) toast(tr('Maximum length reached: 1 minute'));
 }
 function previewVoice() {
