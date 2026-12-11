@@ -5582,7 +5582,14 @@ function onVoiceStopped(token) {
   if (dur < VOICE_MIN_MS || blob.size < 300) { resetVoice(); return toast(tr('Recording is too short')); }
   voice.blob = blob; voice.dur = Math.round(dur / 100) / 10; voice.peaks = peaksFrom(voice.levels, VOICE_BARS);
   voice.state = 'review'; showRecorder('review');
-  if (voice.dbg) toast('Mic debug · input dB / gain dB per 0.25s (S = voice detected): ' + voice.dbg.lv.slice(0, 16).join(' ') + ' · events: ' + (voice.dbg.ev.join(',') || 'none'), 12000);
+  if (voice.dbg) {                                      // DIAGNOSTIC: measure the RECORDED file itself (RMS dB per 0.5 s) and compare with what the mic delivered
+    const d = voice.dbg, inp = d.lv.slice(0, 16).join(' '), ev = d.ev.join(',') || 'none';
+    blob.arrayBuffer().then(ab => new OfflineAudioContext(1, 1, 48000).decodeAudioData(ab)).then(buf => {
+      const x = buf.getChannelData(0), w = Math.round(buf.sampleRate * 0.5), out = [];
+      for (let i = 0; i < x.length && out.length < 12; i += w) { let sm = 0, n = 0; for (let k = i; k < Math.min(i + w, x.length); k++) { sm += x[k] * x[k]; n++; } out.push(Math.round(20 * Math.log10(Math.sqrt(sm / n) + 1e-5))); }
+      toast('FILE dB per 0.5s: ' + out.join(' ') + '  |  MIC dB/gain per 0.25s: ' + inp + '  |  events: ' + ev, 20000);
+    }).catch(() => toast('Mic debug · input dB / gain dB per 0.25s: ' + inp + ' · events: ' + ev, 12000));
+  }
   if (auto) toast(tr('Maximum length reached: 1 minute'));
 }
 function previewVoice() {
