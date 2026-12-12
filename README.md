@@ -241,6 +241,11 @@ Choose the method used for what you send: **AES-256** (default, recommended) or 
 
 ---
 
+
+### About
+
+Shows the app's name and **version** (`APP_VERSION` in `index.html`; keep it in step with `package.json` and this README), links to the **GitHub repository** and its **issues** page, a one-line summary of what Wormhole is built with, and the browser and system you are using. **Copy details** puts a short summary on the clipboard (version, browser, language, window size, secure-connection and online status, encryption method, time) to paste into a bug report. It contains no account name, ID or messages.
+
 ## Languages
 
 The interface ships in the six official UN languages: **English, 中文 (简体), Français, Русский, Español, العربية**. Pick one in *Settings → Appearance → Language*, or leave it on **Auto**, which follows the browser's language and falls back to English. The choice is saved in the browser and applied to `<html lang dir>` before the first paint.
