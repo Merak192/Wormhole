@@ -5308,11 +5308,11 @@ messages.addEventListener('click', e => {
 const VOICE_MAX_MS = 60000, VOICE_MIN_MS = 600, VOICE_BARS = 40, VOICE_MAX_BYTES = 2 * 1024 * 1024;
 const composerBox = $('#composerBox'), btnMic = $('#btnMic'), recBar = $('#recBar'), recWave = $('#recWave'),
       recTime = $('#recTime'), recMain = $('#recMain'), recCancel = $('#recCancel'), recPlay = $('#recPlay');
-const voice = { state: 'idle', peerId: null, stream: null, rec: null, ctx: null, analyser: null, buf: null, chunks: [],
+const voice = { state: 'idle', peerId: null, stream: null, ctx: null, src: null, node: null, pcm: [], samples: 0, rate: 48000, curRms: 0, peakRms: 0.004,
   levels: [], lvl: 0, t0: 0, elapsed: 0, tick: 0, limit: 0, discard: false, auto: false, blob: null, mime: '', dur: 0, peaks: [],
   audio: null, url: '', bars: [], token: 0, started: false, gotData: false, chunkSize: 0, watchdog: 0, revealT: 0 };
 const fmtClock = ms => { const s = Math.max(0, Math.round(ms / 1000)); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); };
-if (!window.MediaRecorder) btnMic.hidden = true;     // no recording support at all: no button
+if (!(window.AudioContext || window.webkitAudioContext)) btnMic.hidden = true;     // no Web Audio at all: no button
 
 /* A voice offer from a peer: only a short, small, well-formed audio clip is auto-accepted. */
 function sanitizeVoiceOffer(offer) {
@@ -5373,120 +5373,56 @@ function showRecorder(mode) {
   if (review) { buildReviewBars(); paintReview(0); }
 }
 function hideRecorder() { composerBox.classList.remove('rec-on'); recBar.classList.remove('review'); }
+/* ---- RECORDING ENGINE (v2) ---------------------------------------------------------------------------------
+   Design: capture RAW samples, fix the loudness AFTER the take.
+   1. CAPTURE   microphone -> ScriptProcessor -> plain Float32 chunks in memory. No live gain, no live
+                compressor, no encoder, nothing that can ramp, lag or swallow the first words. The bar appears when
+                the first real audio arrives, and everything from that moment is kept.
+   2. PROCESS   (processTake, runs once when you press stop) with the WHOLE take in hand: high-pass, resample to
+                16 kHz, measure the room-noise floor, find where the voice is, trim silence at both ends, then ride
+                a smoothed gain so the voice always lands at the same loudness (a quiet start and a loud middle come
+                out equal), then a soft limiter so nothing clips.
+   3. SAVE      16-bit mono 16 kHz WAV: plays on every browser and phone, and 1 minute is 1.92 MB (< VOICE_MAX_BYTES).
+   Debug: open the page with ?voicedebug in the address to see the measured levels after each recording.   */
+const VOICE_RATE = 16000, VOICE_TARGET = 0.1;           // output sample rate; target speech loudness (RMS 0.1 = -20 dBFS)
+const VOICE_DEBUG = /[?&#]voicedebug\b/.test(location.href);
+
 function releaseMedia() {
-  clearInterval(voice.tick); clearInterval(voice.agc); clearTimeout(voice.limit); clearTimeout(voice.watchdog); clearTimeout(voice.revealT);
+  clearInterval(voice.tick); clearTimeout(voice.limit); clearTimeout(voice.watchdog);
+  try { if (voice.node) { voice.node.onaudioprocess = null; voice.node.disconnect(); } } catch (e) { /* ignore */ }
+  try { if (voice.src) voice.src.disconnect(); } catch (e) { /* ignore */ }
   if (voice.stream) voice.stream.getTracks().forEach(t => t.stop());
-  if (voice.mic && voice.mic !== voice.stream) voice.mic.getTracks().forEach(t => t.stop());
   if (voice.ctx) try { voice.ctx.close(); } catch (e) { /* ignore */ }
-  voice.stream = null; voice.mic = null; voice.ctx = null; voice.analyser = null;
+  voice.stream = null; voice.ctx = null; voice.node = null; voice.src = null;
 }
 function resetVoice() {
-  voice.token++;                          // any start-up still in flight (permission prompt, opening the mic, late recorder events) ends here
+  voice.token++;                          // anything still in flight (permission prompt, opening the mic, processing) ends here
   releaseMedia();
   if (voice.audio) { voice.audio.pause(); voice.audio = null; }
   if (voice.url) { URL.revokeObjectURL(voice.url); voice.url = ''; }
-  Object.assign(voice, { state: 'idle', peerId: null, rec: null, chunks: [], levels: [], lvl: 0, blob: null, discard: false, auto: false,
-    peaks: [], shown: null, dur: 0, started: false, gotData: false, chunkSize: 0 });
-  hideRecorder(); btnMic.disabled = false; btnMic.classList.remove('busy');
+  Object.assign(voice, { state: 'idle', peerId: null, pcm: [], samples: 0, levels: [], lvl: 0, curRms: 0, blob: null, auto: false,
+    peaks: [], shown: null, dur: 0 });
+  hideRecorder(); btnMic.disabled = false; btnMic.classList.remove('busy'); recMain.disabled = false;
 }
-function cancelVoice({ notify = false } = {}) {
-  if (voice.rec && voice.rec.state !== 'inactive') {         // a recorder exists (starting or recording): stop it; onstop → resetVoice()
-    voice.discard = true; try { voice.rec.stop(); } catch (e) { resetVoice(); }
-  } else resetVoice();
-  if (notify) toast(tr('Recording discarded'));
-}
-function failStart(msg = 'Couldn’t start recording') {
-  const rec = voice.rec; resetVoice();
-  try { if (rec && rec.state !== 'inactive') rec.stop(); } catch (e) { /* ignore */ }
-  toast(tr(msg));
-}
-function pickMime() {
-  for (const m of ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg;codecs=opus'])
-    if (window.MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(m)) return m;
-  return '';
-}
-/* The level meter's AudioContext is created INSIDE the click (so it is allowed to start, also on Safari) and
-   in parallel with the microphone opening, instead of after it. */
-function openMeter() {
-  try { const AC = window.AudioContext || window.webkitAudioContext; voice.ctx = new AC(); if (voice.ctx.resume) voice.ctx.resume().catch(() => {}); }
-  catch (e) { voice.ctx = null; }
-}
-/* LOUDNESS. A raw microphone track is quiet (typical speech peaks at -30..-20 dBFS), and autoGainControl is
-   ignored on Safari/iOS and weak elsewhere: that is why you had to shout. So the recorded audio goes through
-   a small chain:  mic -> compressor (lifts quiet speech, tames loud) -> makeup gain -> limiter (no clipping)
-   -> MediaStreamDestination, and THAT stream is what MediaRecorder records. The level meter reads the same
-   processed signal. Returns the stream to record (the raw mic stream if the audio graph can't be built). */
-/* Adaptive gain ("fast AGC"): the browser's own AGC is off (slow, and it amplifies noise), and the mic level can
-   itself change during the first seconds (headset switching modes, OS "enhancements"), so a fixed gain can't work.
-   Every 25 ms the input level is measured and the gain is steered so speech lands around -18 dBFS: quickly down
-   when it is too loud, quickly up when speech is too quiet, and frozen/slowly relaxed during silence so room
-   noise is never pumped up. It starts high, so the very first words are already loud. */
-const AGC = { start: 4, min: 1, max: 60, target: 0.12, gate: 0.0009, nfMin: 0.0004, rest: 8 };   // gate/nfMin ~ -61/-68 dBFS
-function attachMeter(stream) {
-  if (!voice.ctx || voice.ctx.state === 'closed') return stream;
-  try {
-    const ctx = voice.ctx;
-    let src = ctx.createMediaStreamSource(stream);
-    const hp = ctx.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = 90; hp.Q.value = 0.7;   // cuts rumble / hum before it is boosted
-    const gain = ctx.createGain(); gain.gain.value = AGC.start;
-    const inAn = ctx.createAnalyser(); inAn.fftSize = 1024;            // measures the mic BEFORE the gain
-    const lev = ctx.createDynamicsCompressor();                         // gentle leveller after the gain
-    lev.threshold.value = -24; lev.knee.value = 20; lev.ratio.value = 3; lev.attack.value = 0.005; lev.release.value = 0.25;
-    const lim = ctx.createDynamicsCompressor();                         // limiter so the boost never clips
-    lim.threshold.value = -2; lim.knee.value = 0; lim.ratio.value = 20; lim.attack.value = 0.001; lim.release.value = 0.1;
-    const dest = ctx.createMediaStreamDestination();
-    src.connect(hp); hp.connect(inAn); hp.connect(gain); gain.connect(lev); lev.connect(lim); lim.connect(dest);
-    voice.analyser = ctx.createAnalyser(); voice.analyser.fftSize = 512; lim.connect(voice.analyser);
-    voice.buf = new Uint8Array(voice.analyser.fftSize);
-    voice.swapMic = ns => { try { src.disconnect(); } catch (e) { /* ignore */ } src = ctx.createMediaStreamSource(ns); src.connect(hp); };
-    const ib = new Float32Array(inAn.fftSize); let g = AGC.start, nf = 0;     // FLOAT samples: the 8-bit analyser can't see anything below about -42 dB     // nf = running estimate of the room-noise level
-    clearInterval(voice.agc);
-    voice.agc = setInterval(() => {
-      if (ctx.state !== 'running') return;
-      inAn.getFloatTimeDomainData(ib);
-      let sum = 0; for (let k = 0; k < ib.length; k++) sum += ib[k] * ib[k];
-      const rms = Math.sqrt(sum / ib.length);
-      voice.inRms = rms;
-      if (rms < 1e-5) { if (voice.dbg && performance.now() - voice.dbg.t < 6000 && ++voice.dbg.n % 10 === 0) voice.dbg.lv.push('0'); return; }   // mic still delivers digital silence: nothing to measure yet
-      if (rms > (voice.maxIn || 0)) voice.maxIn = rms;
-      nf = nf === 0 ? Math.max(rms, AGC.nfMin) : rms < nf * 2.2 ? nf + (rms - nf) * 0.06 : nf * 1.0015;   // follows noise both ways; frozen (creeping) while voice is present
-      nf = Math.max(nf, AGC.nfMin);                                         // never below a realistic floor, or pure noise gets flagged as speech
-      const speech = rms > Math.max(AGC.gate, nf * 2.2);                     // clearly above the noise floor (about +7 dB) = voice
-      if (speech) {
-        const want = Math.max(AGC.min, Math.min(AGC.max, AGC.target / rms));
-        g += (want - g) * (want < g ? 0.5 : 0.18);                           // fast down, fast-ish up
-      } else g += (Math.min(g, Math.max(AGC.min, Math.min(AGC.rest, 0.02 / Math.max(nf, 1e-4)))) - g) * 0.05;   // noise only: never rise; settle where noise stays under -34 dBFS
-      gain.gain.setTargetAtTime(g, ctx.currentTime, 0.015);
-      if (voice.dbg && performance.now() - voice.dbg.t < 6000 && ++voice.dbg.n % 10 === 0) voice.dbg.lv.push(Math.round(20 * Math.log10(rms + 1e-5)) + '/' + Math.round(20 * Math.log10(g)) + (speech ? 'S' : ''));
-    }, 25);
-    return dest.stream;
-  } catch (e) { voice.analyser = null; return stream; }
-}
-/* The recording bar only appears once audio is REALLY being captured: the recorder has started AND has produced
-   its first chunk (and the level meter is running, or has had its chance). Before that the mic button pulses.
-   So whatever is said after the bar appears is in the recording, and the timer starts at the true start. */
-function revealWhenLive(token) {
-  if (token !== voice.token || voice.state !== 'starting' || !voice.started || !voice.gotData) return;
-  const meterOk = !voice.ctx || voice.ctx.state === 'running' || performance.now() - voice.t0 > 400;
-  if (!meterOk) { clearTimeout(voice.revealT); voice.revealT = setTimeout(() => revealWhenLive(token), 40); return; }
-  clearTimeout(voice.watchdog);
-  voice.state = 'recording'; btnMic.classList.remove('busy');
-  showRecorder('recording'); buildBars(); paintLive();         // build after showing: the dashes are sized from the visible width
-  voice.tick = setInterval(sampleVoice, 60);
-}
+function cancelVoice({ notify = false } = {}) { resetVoice(); if (notify) toast(tr('Recording discarded')); }
+function failStart(msg = 'Couldn’t start recording') { resetVoice(); toast(tr(msg)); }
+
 async function startVoice() {
   const c = cur();
   if (voice.state !== 'idle') return;
   if (!c?.friend) return toast(tr('Open a conversation first'));
-  if (!window.MediaRecorder || !navigator.mediaDevices?.getUserMedia) return toast(tr('Voice messages need a secure (https) connection and microphone support.'));
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC || !navigator.mediaDevices?.getUserMedia) return toast(tr('Voice messages need a secure (https) connection and microphone support.'));
   const token = ++voice.token;
   voice.state = 'starting'; btnMic.disabled = true; btnMic.classList.add('busy');
-  // Everything slow starts right here, inside the click, and runs in parallel: open the microphone, create the
-  // level meter, prepare the encryption key. No echo-cancellation and no browser auto-gain (it ramps up slowly: weak first seconds, and it amplifies
-  // noise); the browser's noise suppression is on, and loudness comes from the fixed gain chain in attachMeter().
+  // Created INSIDE the click (required by Safari / iOS to be allowed to start); the mic opens in parallel.
+  let ctx;
+  try { ctx = new AC(); voice.ctx = ctx; if (ctx.resume) ctx.resume().catch(() => {}); }
+  catch (e) { return failStart(); }
+  // Raw and predictable: no echo-cancellation (it ducks and delays), no browser auto-gain (it ramps slowly and is
+  // ignored by some browsers), the browser's noise suppression ON. Loudness is handled after the take.
   const gum = navigator.mediaDevices.getUserMedia({ audio: { channelCount: { ideal: 1 }, echoCancellation: false, noiseSuppression: true, autoGainControl: false } });
-  openMeter();
-  fileKeyFor(c.friendId, S.encryption).catch(() => {});
+  fileKeyFor(c.friendId, S.encryption).catch(() => {});      // prepare the encryption key in parallel
   let stream;
   try { stream = await gum; }
   catch (e) {
@@ -5500,100 +5436,150 @@ async function startVoice() {
     if (token === voice.token) resetVoice();
     return;
   }
-  // The processed stream only carries audio while the AudioContext is running: if it can't start, record the raw mic.
-  if (voice.ctx && voice.ctx.state !== 'running') await Promise.race([voice.ctx.resume().catch(() => {}), new Promise(r => setTimeout(r, 500))]);
+  if (ctx.state !== 'running') await Promise.race([ctx.resume().catch(() => {}), new Promise(r => setTimeout(r, 700))]);
   if (token !== voice.token) { stream.getTracks().forEach(t => t.stop()); return; }
-  const recStream = voice.ctx && voice.ctx.state === 'running' ? attachMeter(stream) : stream;
-  // The browser/macOS can restart the mic right after it opens (the menu-bar mic icon blinks) and the first
-  // moments are then very quiet. Watch the track and only start recording once it has been stable for a while.
-  voice.inRms = 0; voice.maxIn = 0;
-  const dbg = voice.dbg = { t: performance.now(), n: 0, lv: [], ev: [] };
-  let lastEvt = performance.now();
-  const track = stream.getAudioTracks()[0];
-  const note = n => { dbg.ev.push(n + '@' + Math.round(performance.now() - dbg.t)); lastEvt = performance.now(); };
-  if (track) {
-    track.addEventListener('mute', () => note('mute'));
-    track.addEventListener('unmute', () => note('unmute'));
-    track.addEventListener('ended', async () => {
-      note('ended');
-      if (token !== voice.token || !voice.swapMic || (voice.state !== 'starting' && voice.state !== 'recording')) return;
-      try {                                                    // reopen the mic and plug it into the same audio graph: the recorder keeps going
-        const ns = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: { ideal: 1 }, echoCancellation: false, noiseSuppression: true, autoGainControl: false } });
-        if (token !== voice.token) return ns.getTracks().forEach(t => t.stop());
-        voice.swapMic(ns); voice.mic = ns; note('reopened');
-      } catch (e) { note('reopen-failed'); }
-    });
-  }
-  for (let w = 0; w < 30; w++) {                              // up to 3 s
-    const now = performance.now();
-    if (voice.inRms > 1e-5 && !dbg.live) { dbg.live = now; }
-    if (dbg.live && now - dbg.live >= 300 && now - lastEvt >= 600 && !(track && track.muted)) break;
-    await new Promise(r => setTimeout(r, 100));
-    if (token !== voice.token) return;
-  }
-  const mime = pickMime();
-  let rec;
-  try { rec = new MediaRecorder(recStream, { ...(mime ? { mimeType: mime } : {}), audioBitsPerSecond: 24000 }); }
-  catch (e) { stream.getTracks().forEach(t => t.stop()); resetVoice(); return toast(tr('Couldn’t start recording')); }
-  Object.assign(voice, { peerId: c.id, stream: recStream, mic: stream, rec, chunks: [], levels: [], lvl: 0, discard: false, auto: false, blob: null,
-    started: false, gotData: false, chunkSize: 0, mime: rec.mimeType || mime || 'audio/webm' });
-  rec.ondataavailable = e => {
-    if (e.data && e.data.size) { voice.chunks.push(e.data); voice.chunkSize = e.data.size; }
-    if (!voice.gotData) { voice.gotData = true; revealWhenLive(token); }
+  if (ctx.state !== 'running' || !ctx.createScriptProcessor) { stream.getTracks().forEach(t => t.stop()); return failStart(); }
+  voice.stream = stream; voice.peerId = c.id;
+  const src = ctx.createMediaStreamSource(stream);
+  const node = ctx.createScriptProcessor(4096, 1, 1);
+  const mute = ctx.createGain(); mute.gain.value = 0;           // the processor must be connected to run; silent, so no echo
+  src.connect(node); node.connect(mute); mute.connect(ctx.destination);
+  Object.assign(voice, { src, node, rate: ctx.sampleRate, pcm: [], samples: 0, levels: [], lvl: 0, curRms: 0, peakRms: 0.004, auto: false, blob: null });
+  const maxSamples = Math.round(VOICE_MAX_MS / 1000 * ctx.sampleRate);
+  const t0 = performance.now();
+  node.onaudioprocess = e => {
+    if (token !== voice.token || (voice.state !== 'starting' && voice.state !== 'recording')) return;
+    const x = e.inputBuffer.getChannelData(0);
+    let sum = 0; for (let i = 0; i < x.length; i++) sum += x[i] * x[i];
+    const rms = Math.sqrt(sum / x.length);
+    if (voice.state === 'starting') {                           // go live on the first real audio (some mics deliver digital silence for a moment)
+      if (rms < 1e-6 && performance.now() - t0 < 1500) return;
+      clearTimeout(voice.watchdog);
+      voice.state = 'recording'; btnMic.classList.remove('busy');
+      showRecorder('recording'); buildBars(); paintLive();
+      voice.tick = setInterval(sampleVoice, 60);
+    }
+    voice.pcm.push(new Float32Array(x)); voice.samples += x.length;
+    voice.curRms = rms;
+    if (voice.samples >= maxSamples) { voice.auto = true; setTimeout(stopVoice, 0); }
   };
-  rec.onstart = () => {                                         // capture has begun: the clock and the 1-minute cap start HERE
-    if (token !== voice.token) return;
-    voice.t0 = performance.now(); voice.started = true;
-    voice.limit = setTimeout(() => { voice.auto = true; stopVoice(); }, VOICE_MAX_MS);
-    revealWhenLive(token);
-  };
-  rec.onerror = () => { if (token === voice.token && voice.state === 'starting') failStart(); };
-  rec.onstop = () => onVoiceStopped(token);
   voice.watchdog = setTimeout(() => { if (token === voice.token && voice.state === 'starting') failStart(); }, 4000);
-  rec.start(100);      // 100 ms slices: the first one proves the recorder is producing audio; sizes also drive the dashes if the meter can't run
 }
 function sampleVoice() {
-  const ms = performance.now() - voice.t0;
-  let raw;
-  if (voice.analyser && voice.ctx && voice.ctx.state === 'running') {
-    voice.analyser.getByteTimeDomainData(voice.buf);
-    let sum = 0; for (let i = 0; i < voice.buf.length; i++) { const x = (voice.buf[i] - 128) / 128; sum += x * x; }
-    raw = Math.min(1, Math.pow(Math.sqrt(sum / voice.buf.length) * 3, 0.8));
-  } else raw = Math.max(0.08, Math.min(1, (voice.chunkSize - 90) / 500));   // meter unavailable: loudness from the encoded chunk size
-  voice.lvl = Math.max(raw, voice.lvl * 0.72);          // quick attack, soft decay: the dashes "jump"
+  const ms = voice.samples / voice.rate * 1000, r = voice.curRms || 0;
+  voice.peakRms = Math.max(r, voice.peakRms * 0.992, 0.004);   // the dashes show loudness relative to your own recent peak, so a quiet mic still moves them
+  const raw = Math.min(1, Math.pow(r / voice.peakRms, 0.7));
+  voice.lvl = Math.max(raw, voice.lvl * 0.72);                  // quick attack, soft decay: the dashes "jump"
   voice.levels.push(voice.lvl);
   paintLive();
   recTime.textContent = fmtClock(Math.min(ms, VOICE_MAX_MS)) + ' / ' + fmtClock(VOICE_MAX_MS);
   recTime.classList.toggle('warn', ms >= VOICE_MAX_MS - 10000);
 }
 function stopVoice() {
-  if (voice.state !== 'recording' || !voice.rec) return;
-  voice.elapsed = performance.now() - voice.t0;
-  clearInterval(voice.tick); clearTimeout(voice.limit);
-  voice.state = 'stopping'; recMain.disabled = true;
-  try { voice.rec.stop(); } catch (e) { resetVoice(); }
+  if (voice.state !== 'recording') return;
+  const token = voice.token, pcm = voice.pcm, rate = voice.rate, auto = voice.auto;
+  clearInterval(voice.tick);
+  voice.state = 'processing'; recMain.disabled = true; voice.pcm = [];
+  releaseMedia();                                               // the microphone is off from this moment
+  setTimeout(() => {                                            // let the UI repaint first; processing a full minute takes a fraction of a second
+    let out = null;
+    try { out = processTake(pcm, rate); } catch (e) { console.error('voice processing failed', e); }
+    if (token !== voice.token) return;
+    finishTake(out, auto);
+  }, 30);
 }
-function onVoiceStopped(token) {
-  if (token !== voice.token) return;                    // a stale event from a recording that was already torn down
-  const discard = voice.discard, auto = voice.auto, dur = Math.min(VOICE_MAX_MS, voice.elapsed);
-  releaseMedia();
-  if (discard) return resetVoice();
-  const blob = new Blob(voice.chunks, { type: voice.mime });
-  voice.chunks = [];
+function finishTake(out, auto) {
   recMain.disabled = false;
-  if (dur < VOICE_MIN_MS || blob.size < 300) { resetVoice(); return toast(tr('Recording is too short')); }
-  voice.blob = blob; voice.dur = Math.round(dur / 100) / 10; voice.peaks = peaksFrom(voice.levels, VOICE_BARS);
+  if (!out) { resetVoice(); return toast(tr('Couldn’t save the recording')); }
+  if (out.silent) { resetVoice(); return toast(tr('No sound was recorded. Check your microphone.'), 3500); }
+  if (out.short || out.dur * 1000 < VOICE_MIN_MS) { resetVoice(); return toast(tr('Recording is too short')); }
+  voice.blob = out.blob; voice.mime = 'audio/wav'; voice.dur = Math.round(out.dur * 10) / 10;
+  voice.levels = out.levels; voice.peaks = peaksFrom(out.levels, VOICE_BARS);
   voice.state = 'review'; showRecorder('review');
-  if (voice.dbg) {                                      // DIAGNOSTIC: measure the RECORDED file itself (RMS dB per 0.5 s) and compare with what the mic delivered
-    const d = voice.dbg, inp = d.lv.slice(0, 16).join(' '), ev = d.ev.join(',') || 'none';
-    blob.arrayBuffer().then(ab => new (window.OfflineAudioContext || window.webkitOfflineAudioContext)(1, 1, 48000).decodeAudioData(ab)).then(buf => {
-      const x = buf.getChannelData(0), w = Math.round(buf.sampleRate * 0.5), out = [];
-      for (let i = 0; i < x.length && out.length < 12; i += w) { let sm = 0, n = 0; for (let k = i; k < Math.min(i + w, x.length); k++) { sm += x[k] * x[k]; n++; } out.push(Math.round(20 * Math.log10(Math.sqrt(sm / n) + 1e-5))); }
-      const quiet = (voice.maxIn || 0) < 0.006 ? '  |  HINT: the microphone input is very quiet (peak ' + Math.round(20 * Math.log10((voice.maxIn || 1e-5))) + ' dB). Raise the input volume in your system sound settings.' : '';
-      toast('FILE dB per 0.5s: ' + out.join(' ') + '  |  MIC dB/gain per 0.25s: ' + inp + '  |  events: ' + ev + quiet, 20000);
-    }).catch(() => toast('Mic debug · input dB / gain dB per 0.25s: ' + inp + ' · events: ' + ev, 12000));
-  }
   if (auto) toast(tr('Maximum length reached: 1 minute'));
+  else if (!out.voiced) toast(tr('Very quiet. Check your microphone and input volume.'), 3500);
+  if (VOICE_DEBUG) toast('noise ' + out.noiseDb + ' dB · voice threshold ' + out.thrDb + ' dB · voice ' + out.voiceDb + ' dB · gain ' + out.gainDb + ' dB · peak out ' + out.peakDb + ' dB · ' + out.dur.toFixed(1) + ' s', 15000);
+}
+
+/* Whole-take processing. chunks: Float32Array[] at `rate` Hz. Returns { blob, dur, levels, voiced, ...stats } or null. */
+function processTake(chunks, rate) {
+  let n = 0; for (const c of chunks) n += c.length;
+  if (n < rate * 0.1) return { short: true };
+  const x = new Float32Array(n); { let o = 0; for (const c of chunks) { x.set(c, o); o += c.length; } }
+  // 1) remove DC / rumble: one-pole high-pass at ~80 Hz
+  { const a = Math.exp(-2 * Math.PI * 80 / rate); let px = 0, py = 0; for (let i = 0; i < n; i++) { const v = x[i]; const y0 = a * (py + v - px); px = v; py = y0; x[i] = y0; } }
+  // 2) resample to 16 kHz by averaging each output interval (also a gentle anti-alias low-pass)
+  const ratio = rate / VOICE_RATE, m = Math.floor(n / ratio), y = new Float32Array(m);
+  for (let i = 0; i < m; i++) {
+    const s = i * ratio, e = s + ratio, a0 = Math.floor(s), b0 = Math.floor(e);
+    let acc;
+    if (a0 === b0) acc = x[a0] * (e - s);
+    else { acc = x[a0] * (a0 + 1 - s); for (let k = a0 + 1; k < b0; k++) acc += x[k]; if (b0 < n) acc += x[b0] * (e - b0); }
+    y[i] = acc / ratio;
+  }
+  // 3) 20 ms frames: loudness, noise floor, voice detection
+  const F = 320, nfr = Math.floor(m / F);
+  if (nfr < 5) return { short: true };
+  const rms = new Float32Array(nfr);
+  for (let i = 0; i < nfr; i++) { let sm = 0; for (let k = i * F, e = k + F; k < e; k++) sm += y[k] * y[k]; rms[i] = Math.sqrt(sm / F); }
+  const sorted = Array.from(rms).filter(v => v > 1e-6).sort((p, q) => p - q);
+  if (!sorted.length) return { silent: true };            // the microphone delivered nothing but digital silence
+  const noise = Math.max(sorted[Math.floor(sorted.length * 0.15)], 2e-4);      // the quietest 15% of frames = the room
+  const thr = Math.max(noise * 1.8, 0.0005);                                    // above the room = voice (kept low: a weak start must never be mistaken for silence)
+  const sp = new Uint8Array(nfr);
+  for (let i = 0; i < nfr;) {                                                   // a voice burst = at least 2 loud frames in a row (ignores single clicks), plus 100 ms either side
+    if (rms[i] <= thr) { i++; continue; }
+    let j = i; while (j < nfr && rms[j] > thr) j++;
+    if (j - i >= 2) for (let k = Math.max(0, i - 5); k < Math.min(nfr, j + 5); k++) sp[k] = 1;
+    i = j;
+  }
+  let first = -1, last = -1; for (let i = 0; i < nfr; i++) if (sp[i]) { if (first < 0) first = i; last = i; }
+  const voiced = first >= 0;
+  // 4) trim only the dead air around the voice: keep 400 ms before the first word and 600 ms after the last
+  const fs = voiced ? Math.max(0, first - 20) : 0, fe = voiced ? Math.min(nfr, last + 1 + 30) : nfr;
+  // 5) gain per frame from the voice level in a +-0.5 s window (prefix sums over voice frames)
+  const pre = new Float64Array(nfr + 1), cnt = new Int32Array(nfr + 1);
+  for (let i = 0; i < nfr; i++) { pre[i + 1] = pre[i] + (sp[i] ? rms[i] * rms[i] : 0); cnt[i + 1] = cnt[i] + sp[i]; }
+  const gdb = new Float32Array(nfr);
+  let allLvl;
+  if (voiced) allLvl = Math.sqrt(pre[nfr] / cnt[nfr]);
+  else { const q = sorted[Math.floor(sorted.length * 0.9)]; allLvl = q; }
+  for (let i = 0; i < nfr; i++) {
+    let lvl = allLvl;
+    if (voiced) { const a = Math.max(0, i - 25), b = Math.min(nfr, i + 26), c = cnt[b] - cnt[a]; if (c >= 3) lvl = Math.sqrt((pre[b] - pre[a]) / c); }
+    const g = Math.max(voiced ? 0.7 : 1, Math.min(voiced ? 60 : 8, VOICE_TARGET / Math.max(lvl, 1e-5)));   // up to +35 dB with a voice; only +18 dB if nothing but noise was heard
+    gdb[i] = Math.log(g);
+  }
+  for (let i = 1; i < nfr; i++) gdb[i] += (gdb[i - 1] - gdb[i]) * 0.85;          // smooth the gain curve (zero-phase: forward then backward)
+  for (let i = nfr - 2; i >= 0; i--) gdb[i] += (gdb[i + 1] - gdb[i]) * 0.85;
+  // 6) apply gain (interpolated per sample), soft limiter, short fades, 16-bit
+  const s0 = fs * F, s1 = fe * F, len = s1 - s0, pcm = new Int16Array(len), fade = 80;
+  const lim = v => { const a = Math.abs(v); if (a < 0.7) return v; const t = 0.7 + 0.3 * Math.tanh((a - 0.7) / 0.3); return v < 0 ? -t : t; };
+  let peak = 0, gmin = 1e9, gmax = 0, vsum = 0, vn = 0;
+  const outF = new Float32Array(len);
+  for (let i = 0; i < len; i++) {
+    const pos = (s0 + i) / F, j = Math.min(nfr - 1, Math.floor(pos)), j2 = Math.min(nfr - 1, j + 1), fr = pos - j;
+    const g = Math.exp(gdb[j] * (1 - fr) + gdb[j2] * fr);
+    let v = lim(y[s0 + i] * g);
+    if (i < fade) v *= i / fade; else if (len - 1 - i < fade) v *= (len - 1 - i) / fade;
+    outF[i] = v; if (Math.abs(v) > peak) peak = Math.abs(v);
+    pcm[i] = Math.max(-32768, Math.min(32767, Math.round(v * 32767)));
+    if (g < gmin) gmin = g; if (g > gmax) gmax = g;
+  }
+  for (let i = fs; i < fe; i++) if (sp[i]) { vsum += rms[i] * rms[i]; vn++; }
+  // 7) WAV container
+  const wav = new ArrayBuffer(44 + len * 2), dv = new DataView(wav);
+  const str = (o, t) => { for (let i = 0; i < t.length; i++) dv.setUint8(o + i, t.charCodeAt(i)); };
+  str(0, 'RIFF'); dv.setUint32(4, 36 + len * 2, true); str(8, 'WAVE'); str(12, 'fmt '); dv.setUint32(16, 16, true);
+  dv.setUint16(20, 1, true); dv.setUint16(22, 1, true); dv.setUint32(24, VOICE_RATE, true); dv.setUint32(28, VOICE_RATE * 2, true);
+  dv.setUint16(32, 2, true); dv.setUint16(34, 16, true); str(36, 'data'); dv.setUint32(40, len * 2, true);
+  new Int16Array(wav, 44, len).set(pcm);
+  // 8) waveform for the review bar / the receiver: loudness every 50 ms of the FINAL audio
+  const levels = [], H = 800;
+  for (let i = 0; i + H <= len; i += H) { let sm = 0; for (let k = i; k < i + H; k++) sm += outF[k] * outF[k]; levels.push(Math.sqrt(sm / H)); }
+  const db = v => Math.round(20 * Math.log10(Math.max(v, 1e-6)));
+  return { blob: new Blob([wav], { type: 'audio/wav' }), dur: len / VOICE_RATE, levels, voiced,
+    noiseDb: db(noise), thrDb: db(thr), voiceDb: db(Math.sqrt(vn ? vsum / vn : 0)), gainDb: db(gmin) + '..' + db(gmax), peakDb: db(peak) };
 }
 function previewVoice() {
   if (voice.state !== 'review' || !voice.blob) return;
@@ -5613,7 +5599,7 @@ function sendVoice() {
   if (voice.state !== 'review' || !voice.blob || !c?.friend) return;
   // Voice messages travel peer to peer, like files: the other person must be connected right now.
   if (c.p2pState !== 'open') return toast(tr('They need to be online to receive a voice message'));
-  const ext = /mp4/.test(voice.mime) ? 'm4a' : /ogg/.test(voice.mime) ? 'ogg' : 'webm';
+  const ext = 'wav';
   const d = new Date(), z = n => String(n).padStart(2, '0');
   const name = `voice-${d.getFullYear()}-${z(d.getMonth() + 1)}-${z(d.getDate())}-${z(d.getHours())}${z(d.getMinutes())}${z(d.getSeconds())}.${ext}`;
   const file = new File([voice.blob], name, { type: voice.mime });
