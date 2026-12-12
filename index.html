@@ -5419,9 +5419,11 @@ async function startVoice() {
   let ctx;
   try { ctx = new AC(); voice.ctx = ctx; if (ctx.resume) ctx.resume().catch(() => {}); }
   catch (e) { return failStart(); }
-  // Raw and predictable: no echo-cancellation (it ducks and delays), no browser auto-gain (it ramps slowly and is
-  // ignored by some browsers), the browser's noise suppression ON. Loudness is handled after the take.
-  const gum = navigator.mediaDevices.getUserMedia({ audio: { channelCount: { ideal: 1 }, echoCancellation: false, noiseSuppression: true, autoGainControl: false } });
+  // Fully RAW capture. All three browser processors are named explicitly and switched off (in Chrome a missing one can
+  // stay on): echo-cancellation (needs time to "converge" and suppresses the first words), auto-gain (ramps up slowly, and on a
+  // Mac Chrome's version moves the system input-volume slider), noise-suppression (has a start-up learning phase).
+  // Loudness is fixed after the take, in processTake().
+  const gum = navigator.mediaDevices.getUserMedia({ audio: { channelCount: { ideal: 1 }, echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
   fileKeyFor(c.friendId, S.encryption).catch(() => {});      // prepare the encryption key in parallel
   let stream;
   try { stream = await gum; }
@@ -5440,6 +5442,8 @@ async function startVoice() {
   if (token !== voice.token) { stream.getTracks().forEach(t => t.stop()); return; }
   if (ctx.state !== 'running' || !ctx.createScriptProcessor) { stream.getTracks().forEach(t => t.stop()); return failStart(); }
   voice.stream = stream; voice.peerId = c.id;
+  { const tr0 = stream.getAudioTracks()[0], st = (tr0 && tr0.getSettings && tr0.getSettings()) || {};
+    voice.info = 'mic "' + ((tr0 && tr0.label) || '?') + '" · browser applied: echoCancel=' + st.echoCancellation + ' noiseSuppr=' + st.noiseSuppression + ' autoGain=' + st.autoGainControl + ' · ' + ctx.sampleRate + ' Hz'; }
   const src = ctx.createMediaStreamSource(stream);
   const node = ctx.createScriptProcessor(4096, 1, 1);
   const mute = ctx.createGain(); mute.gain.value = 0;           // the processor must be connected to run; silent, so no echo
@@ -5497,8 +5501,8 @@ function finishTake(out, auto) {
   voice.levels = out.levels; voice.peaks = peaksFrom(out.levels, VOICE_BARS);
   voice.state = 'review'; showRecorder('review');
   if (auto) toast(tr('Maximum length reached: 1 minute'));
-  else if (!out.voiced) toast(tr('Very quiet. Check your microphone and input volume.'), 3500);
-  if (VOICE_DEBUG) toast('noise ' + out.noiseDb + ' dB · voice threshold ' + out.thrDb + ' dB · voice ' + out.voiceDb + ' dB · gain ' + out.gainDb + ' dB · peak out ' + out.peakDb + ' dB · ' + out.dur.toFixed(1) + ' s', 15000);
+  else if (!out.voiced) toast(tr('Very quiet. Check System Settings › Sound › Input volume.'), 3500);
+  if (VOICE_DEBUG) toast((voice.info || '') + ' · noise ' + out.noiseDb + ' dB · voice threshold ' + out.thrDb + ' dB · voice ' + out.voiceDb + ' dB · gain ' + out.gainDb + ' dB · peak out ' + out.peakDb + ' dB · ' + out.dur.toFixed(1) + ' s', 15000);
 }
 
 /* Whole-take processing. chunks: Float32Array[] at `rate` Hz. Returns { blob, dur, levels, voiced, ...stats } or null. */
