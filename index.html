@@ -5407,6 +5407,22 @@ function resetVoice() {
 function cancelVoice({ notify = false } = {}) { resetVoice(); if (notify) toast(tr('Recording discarded')); }
 function failStart(msg = 'Couldn’t start recording') { resetVoice(); toast(tr(msg)); }
 
+/* SAFARI WARM-UP. Measured on a MacBook: Chrome delivers your voice from the first 0.5 s, but Safari's microphone is effectively
+   DEAD for about 3 s after it opens (only the noise floor, around -68 dB), then switches on (about -44 dB). Nothing said in
+   that window exists in the signal, so no gain can bring it back. The page therefore keeps the mic pulsing ("getting ready")
+   and starts the recording the moment the signal comes alive: a sustained jump of 15 dB over the dead floor, or after
+   WARM_MAX_MS at the latest. Browsers that report their processing settings (Chrome, Firefox) start immediately. */
+const WARM_MAX_MS = 4300;
+function makeLiveDetector(warm) {
+  let ema = 0, lo = Infinity, hits = 0;
+  return (rms, ms) => {
+    if (!warm) return !(rms < 1e-6 && ms < 1500);             // normal browsers: live on the first real audio
+    if (rms >= 1e-6) { ema = ema ? ema * 0.7 + rms * 0.3 : rms; lo = Math.min(lo, ema); }
+    if (ms < 600) return false;                                // first 0.6 s: just learn the dead floor
+    hits = (ema > lo * 5.6 && ema > 0.0015) ? hits + 1 : 0;     // +15 dB over the floor, and not just a whisper of noise
+    return hits >= 3 || ms >= WARM_MAX_MS;
+  };
+}
 async function startVoice() {
   const c = cur();
   if (voice.state !== 'idle') return;
@@ -5423,7 +5439,7 @@ async function startVoice() {
   // stay on): echo-cancellation (needs time to "converge" and suppresses the first words), auto-gain (ramps up slowly, and on a
   // Mac Chrome's version moves the system input-volume slider), noise-suppression (has a start-up learning phase).
   // Loudness is fixed after the take, in processTake().
-  const gum = navigator.mediaDevices.getUserMedia({ audio: { channelCount: { ideal: 1 }, echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+  const gum = navigator.mediaDevices.getUserMedia({ audio: { channelCount: { ideal: 1 }, echoCancellation: false, noiseSuppression: false, autoGainControl: false, voiceIsolation: false } });
   fileKeyFor(c.friendId, S.encryption).catch(() => {});      // prepare the encryption key in parallel
   let stream;
   try { stream = await gum; }
@@ -5443,7 +5459,10 @@ async function startVoice() {
   if (ctx.state !== 'running' || !ctx.createScriptProcessor) { stream.getTracks().forEach(t => t.stop()); return failStart(); }
   voice.stream = stream; voice.peerId = c.id;
   { const tr0 = stream.getAudioTracks()[0], st = (tr0 && tr0.getSettings && tr0.getSettings()) || {};
-    voice.info = 'mic "' + ((tr0 && tr0.label) || '?') + '" · browser applied: echoCancel=' + st.echoCancellation + ' noiseSuppr=' + st.noiseSuppression + ' autoGain=' + st.autoGainControl + ' · ' + ctx.sampleRate + ' Hz'; }
+    voice.info = 'mic "' + ((tr0 && tr0.label) || '?') + '" · browser applied: echoCancel=' + st.echoCancellation + ' noiseSuppr=' + st.noiseSuppression + ' autoGain=' + st.autoGainControl + ' · ' + ctx.sampleRate + ' Hz'; }  // (the warm-up wait is appended in finishTake)
+  const warm = (() => { try { const st = stream.getAudioTracks()[0].getSettings(); return st.noiseSuppression === undefined || st.autoGainControl === undefined; } catch (e) { return false; } })();
+  voice.live = makeLiveDetector(warm); voice.warm = warm;
+  if (warm) toast(tr('Getting the microphone ready…'), 3500);
   const src = ctx.createMediaStreamSource(stream);
   const node = ctx.createScriptProcessor(4096, 1, 1);
   const mute = ctx.createGain(); mute.gain.value = 0;           // the processor must be connected to run; silent, so no echo
@@ -5457,7 +5476,8 @@ async function startVoice() {
     let sum = 0; for (let i = 0; i < x.length; i++) sum += x[i] * x[i];
     const rms = Math.sqrt(sum / x.length);
     if (voice.state === 'starting') {                           // go live on the first real audio (some mics deliver digital silence for a moment)
-      if (rms < 1e-6 && performance.now() - t0 < 1500) return;
+      if (!voice.live(rms, performance.now() - t0)) return;
+      voice.liveAfter = Math.round(performance.now() - t0);
       clearTimeout(voice.watchdog);
       voice.state = 'recording'; btnMic.classList.remove('busy');
       showRecorder('recording'); buildBars(); paintLive();
@@ -5467,7 +5487,7 @@ async function startVoice() {
     voice.curRms = rms;
     if (voice.samples >= maxSamples) { voice.auto = true; setTimeout(stopVoice, 0); }
   };
-  voice.watchdog = setTimeout(() => { if (token === voice.token && voice.state === 'starting') failStart(); }, 4000);
+  voice.watchdog = setTimeout(() => { if (token === voice.token && voice.state === 'starting') failStart(); }, warm ? WARM_MAX_MS + 2500 : 4000);
 }
 function sampleVoice() {
   const ms = voice.samples / voice.rate * 1000, r = voice.curRms || 0;
@@ -5502,7 +5522,7 @@ function finishTake(out, auto) {
   voice.state = 'review'; showRecorder('review');
   if (auto) toast(tr('Maximum length reached: 1 minute'));
   else if (!out.voiced) toast(tr('Very quiet. Check System Settings › Sound › Input volume.'), 3500);
-  if (VOICE_DEBUG) toast((voice.info || '') + ' · noise ' + out.noiseDb + ' dB · voice threshold ' + out.thrDb + ' dB · voice ' + out.voiceDb + ' dB · gain ' + out.gainDb + ' dB · peak out ' + out.peakDb + ' dB · ' + out.dur.toFixed(1) + ' s · RAW mic dB per 0.5s: ' + out.rawDb, 25000);
+  if (VOICE_DEBUG) toast((voice.info || '') + ' · warm-up ' + (voice.warm ? 'ON' : 'off') + ', live after ' + voice.liveAfter + ' ms · noise ' + out.noiseDb + ' dB · voice threshold ' + out.thrDb + ' dB · voice ' + out.voiceDb + ' dB · gain ' + out.gainDb + ' dB · peak out ' + out.peakDb + ' dB · ' + out.dur.toFixed(1) + ' s · RAW mic dB per 0.5s: ' + out.rawDb, 25000);
 }
 
 /* Whole-take processing. chunks: Float32Array[] at `rate` Hz. Returns { blob, dur, levels, voiced, ...stats } or null. */
