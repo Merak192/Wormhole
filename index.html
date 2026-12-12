@@ -5502,7 +5502,7 @@ function finishTake(out, auto) {
   voice.state = 'review'; showRecorder('review');
   if (auto) toast(tr('Maximum length reached: 1 minute'));
   else if (!out.voiced) toast(tr('Very quiet. Check System Settings › Sound › Input volume.'), 3500);
-  if (VOICE_DEBUG) toast((voice.info || '') + ' · noise ' + out.noiseDb + ' dB · voice threshold ' + out.thrDb + ' dB · voice ' + out.voiceDb + ' dB · gain ' + out.gainDb + ' dB · peak out ' + out.peakDb + ' dB · ' + out.dur.toFixed(1) + ' s', 15000);
+  if (VOICE_DEBUG) toast((voice.info || '') + ' · noise ' + out.noiseDb + ' dB · voice threshold ' + out.thrDb + ' dB · voice ' + out.voiceDb + ' dB · gain ' + out.gainDb + ' dB · peak out ' + out.peakDb + ' dB · ' + out.dur.toFixed(1) + ' s · RAW mic dB per 0.5s: ' + out.rawDb, 25000);
 }
 
 /* Whole-take processing. chunks: Float32Array[] at `rate` Hz. Returns { blob, dur, levels, voiced, ...stats } or null. */
@@ -5551,7 +5551,7 @@ function processTake(chunks, rate) {
   for (let i = 0; i < nfr; i++) {
     let lvl = allLvl;
     if (voiced) { const a = Math.max(0, i - 25), b = Math.min(nfr, i + 26), c = cnt[b] - cnt[a]; if (c >= 3) lvl = Math.sqrt((pre[b] - pre[a]) / c); }
-    const g = Math.max(voiced ? 0.7 : 1, Math.min(voiced ? 60 : 8, VOICE_TARGET / Math.max(lvl, 1e-5)));   // up to +35 dB with a voice; only +18 dB if nothing but noise was heard
+    const g = Math.max(voiced ? 0.7 : 1, Math.min(voiced ? 120 : 8, VOICE_TARGET / Math.max(lvl, 1e-5)));  // up to +41 dB with a voice (a weak start can be 15+ dB under the rest); only +18 dB if nothing but noise was heard
     gdb[i] = Math.log(g);
   }
   for (let i = 1; i < nfr; i++) gdb[i] += (gdb[i - 1] - gdb[i]) * 0.85;          // smooth the gain curve (zero-phase: forward then backward)
@@ -5582,7 +5582,8 @@ function processTake(chunks, rate) {
   const levels = [], H = 800;
   for (let i = 0; i + H <= len; i += H) { let sm = 0; for (let k = i; k < i + H; k++) sm += outF[k] * outF[k]; levels.push(Math.sqrt(sm / H)); }
   const db = v => Math.round(20 * Math.log10(Math.max(v, 1e-6)));
-  return { blob: new Blob([wav], { type: 'audio/wav' }), dur: len / VOICE_RATE, levels, voiced,
+  const rawDb = []; for (let i = 0; i + 25 <= nfr && rawDb.length < 16; i += 25) { let sm = 0; for (let k = 0; k < 25; k++) sm += rms[i + k] * rms[i + k]; rawDb.push(db(Math.sqrt(sm / 25))); }   // what the microphone delivered, per 0.5 s, before any gain
+  return { rawDb: rawDb.join(' '), blob: new Blob([wav], { type: 'audio/wav' }), dur: len / VOICE_RATE, levels, voiced,
     noiseDb: db(noise), thrDb: db(thr), voiceDb: db(Math.sqrt(vn ? vsum / vn : 0)), gainDb: db(gmin) + '..' + db(gmax), peakDb: db(peak) };
 }
 function previewVoice() {
