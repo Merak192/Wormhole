@@ -1,7 +1,7 @@
 X-Content-Type-Options: nosniff
 X-Frame-Options: DENY
 Referrer-Policy: same-origin
-Permissions-Policy: camera=(), microphone=(), geolocation=()
+Permissions-Policy: camera=(), microphone=(self), geolocation=()
 # Trystero (P2P signaling) is pinned to a small relay subset in
 # index.html (RELAY_URLS, currently 4 public Nostr relays).
 # connect-src keeps 'self' + a wildcard wss: for those relay WebSockets:
