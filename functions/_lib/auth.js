@@ -5,6 +5,11 @@
  * ─────────────────────────────────────────────────────────────────────────────
  *  user:name:<lowercase username>  ->  "<8-digit id>"                 (name index)
  *  user:id:<8-digit id>            ->  JSON user record               (source of truth)
+ *      { id, username, usernameLower, pw, createdAt,
+ *        usernameChangedAt?,                      // ms epoch of the last rename (cooldown)
+ *        profile?: { displayName?, bio?, hue? } } // optional, personal; written by /api/account/profile
+ *      The 8-digit id is permanent. Everything else in KV refers to people by id, so a
+ *      rename never touches friendships, history, files or presence.
  *  session:<sha256(token)>         ->  JSON { uid, exp }   TTL 7 days (login session)
  *  rl:<bucket>                     ->  JSON { n }          TTL window (rate limiting)
  *
@@ -23,6 +28,11 @@ export const USERNAME_RE = /^[A-Za-z][A-Za-z0-9_]{2,19}$/;
 export const ID_RE = /^\d{8}$/;
 export const PASSWORD_MIN = 8;
 export const PASSWORD_MAX = 128;
+
+// Account settings
+export const USERNAME_COOLDOWN_MS = 24 * 60 * 60 * 1000;   // one rename per 24 hours (a case-only change is free)
+export const DISPLAY_NAME_MAX = 30;                         // characters (code points)
+export const BIO_MAX = 120;
 
 /* ───────────────────────── responses ───────────────────────── */
 
@@ -160,17 +170,51 @@ export async function destroySession(env, request) {
   if (token) await env.WORM_HOLE.delete(`session:${await sha256Hex(token)}`);
 }
 
-export async function getSessionUser(env, request) {
+/** The signed-in user's FULL stored record (includes the password hash: never send it to a browser). */
+export async function getSessionRecord(env, request) {
   const token = readSessionToken(request);
   if (!token) return null;
   const s = await env.WORM_HOLE.get(`session:${await sha256Hex(token)}`, 'json');
   if (!s || s.exp < Date.now()) return null;
-  const user = await env.WORM_HOLE.get(`user:id:${s.uid}`, 'json');
+  return (await env.WORM_HOLE.get(`user:id:${s.uid}`, 'json')) || null;
+}
+
+export async function getSessionUser(env, request) {
+  const user = await getSessionRecord(env, request);
   return user ? publicUser(user) : null;
 }
 
-/** The only shape of a user that is ever sent to the browser. */
-export const publicUser = u => ({ id: u.id, username: u.username, createdAt: u.createdAt });
+/* The shapes of a user that are ever sent to a browser. Never spread a stored record into a response. */
+const profileOf = u => (u && typeof u.profile === 'object' && u.profile) || {};
+/** Visible to anyone who knows the id (friend requests): name, display name, avatar color. */
+export const publicUser = u => ({
+  id: u.id, username: u.username, createdAt: u.createdAt,
+  displayName: profileOf(u).displayName || '',
+  hue: Number.isInteger(profileOf(u).hue) ? profileOf(u).hue : null,
+});
+/** Visible to accepted friends: adds the "about me" line. */
+export const friendUser = u => ({ ...publicUser(u), bio: profileOf(u).bio || '' });
+/** Visible to the account owner only: adds rename cooldown info. */
+export const selfUser = u => ({
+  ...friendUser(u),
+  usernameChangedAt: u.usernameChangedAt || 0,
+  usernameNextChange: u.usernameChangedAt ? u.usernameChangedAt + USERNAME_COOLDOWN_MS : 0,
+});
+
+/**
+ * Validates a one-line profile text. Returns the cleaned string ('' = clear it),
+ * or null when it is invalid (not a string, too long, or contains control /
+ * invisible-formatting characters such as the bidi overrides used for spoofing).
+ * Whitespace runs (including newlines) collapse to one space. ZWNJ/ZWJ stay allowed:
+ * Persian/Arabic text and emoji sequences need them.
+ */
+export function cleanLine(v, max) {
+  if (typeof v !== 'string' || v.length > max * 4) return null;
+  const s = v.normalize('NFC').replace(/\s+/g, ' ').trim();
+  if ([...s].length > max) return null;
+  if (/[\p{Cc}\p{Cf}\p{Cs}\p{Co}]/u.test(s.replace(/[\u200C\u200D]/g, ''))) return null;
+  return s;
+}
 
 /* ───────────────────────── rate limiting (best effort) ─────────────────────────
  * KV is eventually consistent, so this slows brute force rather than hard-capping it.

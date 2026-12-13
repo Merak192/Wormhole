@@ -6,7 +6,7 @@
 import {
   USERNAME_RE, PASSWORD_MIN, PASSWORD_MAX,
   json, fail, guard, readJson, clientIp,
-  allocateId, hashPassword, iterationsFor, createSession, publicUser,
+  allocateId, hashPassword, iterationsFor, createSession, selfUser,
   isLimited, hit,
 } from '../../_lib/auth.js';
 
@@ -68,5 +68,5 @@ export async function onRequestPost({ request, env }) {
 
   await hit(env, bucket, REG_WINDOW);
   const cookie = await createSession(env, request, id);
-  return json({ ok: true, user: publicUser(user) }, 201, { 'set-cookie': cookie });
+  return json({ ok: true, user: selfUser(user) }, 201, { 'set-cookie': cookie });
 }
