@@ -1,17 +1,16 @@
 /**
  * POST /api/account/profile
- * Body: any subset of { displayName, bio, hue }
- *   displayName  string, 1-30 characters. Shown to friends instead of the username. ''/null clears it.
- *   bio          string, up to 120 characters. A one-line "about me" shown to accepted friends. ''/null clears it.
- *   hue          integer 0-359, the avatar color. null resets it to the default (derived from the ID).
+ * Body: any subset of { bio, hue }
+ *   bio   string, up to 120 characters. A one-line "about me" shown to accepted friends. ''/null clears it.
+ *   hue   integer 0-359, the avatar color. null resets it to the default (derived from the ID).
  * 200 -> { ok: true, user }   (the owner's own shape)
  *
- * Stored on the user record as `profile: { displayName?, bio?, hue? }`. The username and the ID are
- * untouched by this endpoint. Text is cleaned by cleanLine() (no control characters, no invisible
- * bidi overrides, whitespace collapsed) and is always HTML-escaped by the browser before display.
+ * Stored on the user record as `profile: { bio?, hue? }`. The username, ID and password are untouched
+ * by this endpoint. Text is cleaned by cleanLine() (no control characters, no invisible bidi overrides,
+ * whitespace collapsed) and is always HTML-escaped by the browser before display.
  */
 import {
-  DISPLAY_NAME_MAX, BIO_MAX,
+  BIO_MAX,
   json, fail, guard, readJson, getSessionRecord, selfUser, cleanLine, isLimited, hit,
 } from '../../_lib/auth.js';
 
@@ -31,15 +30,6 @@ export async function onRequestPost({ request, env }) {
   const profile = { ...(user.profile && typeof user.profile === 'object' ? user.profile : {}) };
   let touched = false;
 
-  if ('displayName' in body) {
-    touched = true;
-    if (body.displayName === null) delete profile.displayName;
-    else {
-      const v = cleanLine(body.displayName, DISPLAY_NAME_MAX);
-      if (v === null) return fail(400, 'invalid_display_name', `Use up to ${DISPLAY_NAME_MAX} characters for your display name, without special control characters.`, 'displayName');
-      if (v === '') delete profile.displayName; else profile.displayName = v;
-    }
-  }
   if ('bio' in body) {
     touched = true;
     if (body.bio === null) delete profile.bio;

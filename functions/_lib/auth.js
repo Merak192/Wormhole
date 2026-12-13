@@ -7,7 +7,8 @@
  *  user:id:<8-digit id>            ->  JSON user record               (source of truth)
  *      { id, username, usernameLower, pw, createdAt,
  *        usernameChangedAt?,                      // ms epoch of the last rename (cooldown)
- *        profile?: { displayName?, bio?, hue? } } // optional, personal; written by /api/account/profile
+ *        pwChangedAt?,                            // ms epoch of the last password change: older sessions are rejected
+ *        profile?: { bio?, hue? } }               // optional, personal; written by /api/account/profile
  *      The 8-digit id is permanent. Everything else in KV refers to people by id, so a
  *      rename never touches friendships, history, files or presence.
  *  session:<sha256(token)>         ->  JSON { uid, exp }   TTL 7 days (login session)
@@ -31,8 +32,7 @@ export const PASSWORD_MAX = 128;
 
 // Account settings
 export const USERNAME_COOLDOWN_MS = 24 * 60 * 60 * 1000;   // one rename per 24 hours (a case-only change is free)
-export const DISPLAY_NAME_MAX = 30;                         // characters (code points)
-export const BIO_MAX = 120;
+export const BIO_MAX = 120;                                 // characters (code points)
 
 /* ───────────────────────── responses ───────────────────────── */
 
@@ -170,13 +170,20 @@ export async function destroySession(env, request) {
   if (token) await env.WORM_HOLE.delete(`session:${await sha256Hex(token)}`);
 }
 
-/** The signed-in user's FULL stored record (includes the password hash: never send it to a browser). */
+/**
+ * The signed-in user's FULL stored record (includes the password hash: never send it to a browser).
+ * A session created before the last password change is rejected: changing the password signs every
+ * other device out. (A session is created at `exp - SESSION_TTL`.)
+ */
 export async function getSessionRecord(env, request) {
   const token = readSessionToken(request);
   if (!token) return null;
   const s = await env.WORM_HOLE.get(`session:${await sha256Hex(token)}`, 'json');
   if (!s || s.exp < Date.now()) return null;
-  return (await env.WORM_HOLE.get(`user:id:${s.uid}`, 'json')) || null;
+  const user = await env.WORM_HOLE.get(`user:id:${s.uid}`, 'json');
+  if (!user) return null;
+  if (user.pwChangedAt && s.exp - SESSION_TTL * 1000 < user.pwChangedAt) return null;
+  return user;
 }
 
 export async function getSessionUser(env, request) {
@@ -186,10 +193,9 @@ export async function getSessionUser(env, request) {
 
 /* The shapes of a user that are ever sent to a browser. Never spread a stored record into a response. */
 const profileOf = u => (u && typeof u.profile === 'object' && u.profile) || {};
-/** Visible to anyone who knows the id (friend requests): name, display name, avatar color. */
+/** Visible to anyone who knows the id (friend requests): username and avatar color. */
 export const publicUser = u => ({
   id: u.id, username: u.username, createdAt: u.createdAt,
-  displayName: profileOf(u).displayName || '',
   hue: Number.isInteger(profileOf(u).hue) ? profileOf(u).hue : null,
 });
 /** Visible to accepted friends: adds the "about me" line. */

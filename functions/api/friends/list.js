@@ -1,7 +1,7 @@
 /**
  * GET /api/friends
- * 200 { ok, friends:[{id,username,displayName,hue,bio,status}], requests:[{uuid,username,displayName,hue,by,status}] }
- *   (displayName / hue / bio are the person's profile; bio is only sent for accepted friends)
+ * 200 { ok, friends:[{id,username,hue,bio,status}], requests:[{uuid,username,hue,by,status}] }
+ *   (hue / bio are the person's profile; bio is only sent for accepted friends)
  *
  *  friends   — accepted relations; these become the left-panel list
  *  requests  — pending relations: by === me.id ("you requested") or incoming

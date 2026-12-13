@@ -122,6 +122,7 @@ functions/
   _lib/auth.js                 sessions, password hashing, rate limiting, request guards
   _lib/friends.js              pairing, encrypted history, receipts, cleared ledger, file metadata
   api/auth/                    register · login · logout · me
+  api/account/                 username · password · profile
   api/friends/                 request · respond · list · history · history-get · ack · recall · clear
   api/files/                   meta · meta-list
   api/presence/                beat · who
@@ -202,7 +203,7 @@ npm run dev           # wrangler pages dev . --kv WORM_HOLE   (local KV, no clou
 
 ## Settings
 
-The **gear** button in the sidebar footer opens a dialog over a blurred app: sections on the left, options on the right. Everything here is personal to the browser (see [Browser storage](#browser-storage)); the only thing that reaches the server is the encryption method of the messages you send.
+The **gear** button in the sidebar footer opens a dialog over a blurred app: sections on the left, options on the right. Everything here is personal to the browser (see [Browser storage](#browser-storage)) except **Account** (stored on your account, so it follows you to every device) and the encryption method of the messages you send.
 
 ### Appearance
 
@@ -241,6 +242,20 @@ Choose the method used for what you send: **AES-256** (default, recommended) or 
 
 ---
 
+
+### Account
+
+Sits second to last, just above About. It lets you change your username and password and set a small profile. **Your 8-digit ID never changes**, and friendships, history and files all refer to people by ID, so nothing breaks when you rename.
+
+- **About me** (up to 120 characters): a one-line status shown in your contact info, to accepted friends only.
+- **Avatar color:** twelve colors or *Default* (derived from your ID). Applied immediately.
+- **Username:** type a new one and confirm with your **current password**. The old name is released straight away and can be taken by someone else. You can sign in with the new username or with your ID. A username can be changed **once every 24 hours** (`USERNAME_COOLDOWN_MS` in `functions/_lib/auth.js`); only changing the capitals (`alice` → `Alice`) is free. Five wrong passwords lock the form for 15 minutes.
+- **Password:** enter the current password and the new one twice (8–128 characters, different from the current). **Every other device is signed out** and returns to the sign-in screen within about a minute; this device stays signed in. Five wrong "current password" attempts lock the form for 15 minutes.
+- **Your ID** with a Copy button, and **Sign out**.
+
+Friends see a new username, about-me line or color the next time their app refreshes the friends list: every minute, and whenever the tab becomes visible again (longer if KV is slow to propagate). The same refresh updates *your* other devices.
+
+The about-me line is plain text: control characters and invisible direction overrides are rejected, and the page escapes it wherever it is shown.
 
 ### About
 
@@ -295,8 +310,8 @@ Everything lives in **one** KV namespace (binding `WORM_HOLE`). KV is a flat key
 
 | Key | Value | Written by | Lifetime |
 |---|---|---|---|
-| `user:id:<id>` | JSON user record | register | permanent |
-| `user:name:<lowercase-name>` | the user's `<id>` | register | permanent |
+| `user:id:<id>` | JSON user record | register / rename / profile | permanent |
+| `user:name:<lowercase-name>` | the user's `<id>` | register / rename | permanent (released on rename) |
 | `session:<sha256(token)>` | JSON `{ uid, exp }` | login / register | 7 days |
 | `idx:<id>` | JSON array of peer ids | friend request / accept | permanent |
 | `friend:<A>:<B>` | JSON `{ status, by, at }` | request / respond | permanent (deleted on decline) |
@@ -317,9 +332,14 @@ Everything lives in **one** KV namespace (binding `WORM_HOLE`). KV is a flat key
   "username": "Alice",
   "usernameLower": "alice",
   "pw": { "algo": "PBKDF2-SHA256", "hash": "…", "salt": "…", "iterations": 100000 },
-  "createdAt": "2026-10-30T12:00:00.000Z"
+  "createdAt": "2026-10-30T12:00:00.000Z",
+  "usernameChangedAt": 1796000000000,
+  "pwChangedAt": 1796000000000,
+  "profile": { "bio": "Hello there", "hue": 210 }
 }
 ```
+
+`usernameChangedAt` (rename cooldown), `pwChangedAt` (sessions created before it are rejected) and `profile` are optional; they appear once the user has used the Account settings. The server never sends the whole record to a browser: `publicUser` (id, username, hue) goes to anyone who knows the ID, `friendUser` adds `bio` for accepted friends, and `selfUser` adds the cooldown for the owner.
 
 Usernames start with a letter (3–20 characters of `A-Za-z0-9_`), so a username can never be confused with an 8-digit ID at sign-in. IDs are uniformly random in `10000000–99999999`.
 
@@ -354,7 +374,7 @@ Usernames start with a letter (3–20 characters of `A-Za-z0-9_`), so a username
 
 `status` is `sending`, `sent` or `received`. File **content is never stored**.
 
-**`rl:<bucket>`** are best-effort throttling counters: `login:<ip>:<sha256(identifier)>` (5 failures per 15 minutes), `reg:<ip>` (10 accounts per hour), `frr:<ip>` (20 friend requests per hour). KV is eventually consistent, so add a Cloudflare WAF rate-limit rule on `/api/auth/*` if you need a hard cap.
+**`rl:<bucket>`** are best-effort throttling counters: `login:<ip>:<sha256(identifier)>` (5 failures per 15 minutes), `reg:<ip>` (10 accounts per hour), `frr:<ip>` (20 friend requests per hour), `uname:<id>` (5 wrong passwords per 15 minutes on the username form), `pw:<id>` (5 wrong current passwords per 15 minutes on the password form), `prof:<id>` (60 profile saves per hour). KV is eventually consistent, so add a Cloudflare WAF rate-limit rule on `/api/auth/*` if you need a hard cap.
 
 ### Clearing a conversation
 
@@ -383,7 +403,10 @@ All endpoints take and return JSON, answer with `{ ok: true, … }` or `{ ok: fa
 | Endpoint | Purpose |
 |---|---|
 | `auth/register`, `auth/login`, `auth/logout`, `GET auth/me` | accounts and sessions |
-| `friends/request`, `friends/respond`, `GET friends/list` | friend graph |
+| `account/username` | change my username `{ username, password }`; needs the current password, 24-hour cooldown (`429 cooldown` with `retryAt`), `409 username_taken` |
+| `account/password` | change my password `{ current, password, confirm }`; signs out every other device and returns a fresh session cookie for this one |
+| `account/profile` | any of `{ bio, hue }`; `''` or `null` clears the about-me line, `hue: null` restores the default color |
+| `friends/request`, `friends/respond`, `GET friends/list` | friend graph (`list` includes each friend's `hue` and `bio`) |
 | `friends/history` | archive one message `{ uuid, text, id?, alg? }`; the server encrypts it |
 | `GET friends/history-get?uuid=` | my visible history `{ key, cleared: [id], msgs: [...] }`; each message includes `alg` |
 | `friends/ack` | delivered / read receipts |
@@ -422,6 +445,8 @@ Deleting browser data removes settings and local file content, never the account
 - Live traffic is encrypted by WebRTC; file chunks add a per-chunk AES-GCM layer.
 - Public Nostr relays are used **only** for WebRTC signalling; message content never goes through them. The relay list is pinned in `index.html` (`RELAY_URLS`).
 - The Trystero library is loaded from jsDelivr (version pinned to `0.26.0`). The Content-Security-Policy in `_headers` allows that origin, WebSocket connections for the relays, `blob:` for received images and media, and nothing else third-party.
+- Changing a username requires the current password and is throttled; it claims the new name, writes the record, then releases the old name, so a failure in the middle never leaves the account without a working login name. KV has no atomic compare-and-set, so two people claiming the same free name in the same instant is best-effort (the loser is told it is taken), as for registration.
+- Changing the password stamps the account with `pwChangedAt`; `getSessionRecord` rejects any session older than that stamp, so every other device is signed out (KV is eventually consistent, so allow up to a minute), and the response carries a new session for the device that changed it.
 - Sessions last 7 days. Passwords are 8–128 characters. Login attempts are throttled per IP and identifier.
 - `_headers` also sets `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin` and a restrictive `Permissions-Policy`.
 - If you run this for other people, guard the KV namespace and your Cloudflare API tokens accordingly: they can read everything, including pair keys.
@@ -430,9 +455,10 @@ Deleting browser data removes settings and local file content, never the account
 
 ## Limits
 
-- History is capped at the newest **200** messages per chat; file metadata at **100** per chat; messages at **2000** characters; voice messages at **1 minute** (and 2 MB on the receiving side).
+- History is capped at the newest **200** messages per chat; file metadata at **100** per chat; messages at **2000** characters; voice messages at **1 minute** (and 2 MB on the receiving side; they are recorded as 16 kHz mono WAV, about 32 KB per second, which is why a full minute is just under that limit).
 - A message cleared by one account stays visible to the other account until *they* clear it too (by design).
 - Live delivery needs both devices online and able to reach a relay and each other (WebRTC, with no TURN server configured). When the direct channel can't be opened, messages still arrive through the KV archive on the next poll, but typing indicators, file transfers and voice messages need the direct channel.
+- A username can be changed once every 24 hours.
 - KV's eventual consistency means other devices may take up to about a minute to reflect a change made from a different region.
 - Notifications need the page to be open (a background tab is fine) and a secure (https) origin.
 
@@ -446,6 +472,7 @@ Deleting browser data removes settings and local file content, never the account
 | The language (or another new feature) doesn't change after an update | The browser is serving the old page. Hard refresh (Ctrl/⌘ + Shift + R) and make sure the new `index.html` is what's deployed. |
 | Messages arrive but files or "typing…" don't | The direct WebRTC channel isn't up (restrictive network, blocked relays). Try another network, or set your own relays in `RELAY_URLS`. |
 | Notifications never appear | The site must be on https and the permission must be *Allow* in the browser's site settings; also check *Settings → Notifications* isn't paused and the chat isn't muted. |
-| The microphone button does nothing, or says access was denied | The page must be on https (or localhost) and the browser's site permission for the microphone must be *Allow*. Without MediaRecorder support the button is hidden. |
+| The microphone button does nothing, or says access was denied | The page must be on https (or localhost) and the browser's site permission for the microphone must be *Allow*. Without Web Audio support the button is hidden. |
+| Voice message is very quiet, or the first words are missing | The recorder captures the raw microphone and evens out the loudness after you press stop, but it cannot recover what the microphone never delivered. On a Mac, raise **System Settings → Sound → Input volume**. **Safari** can deliver silence for about 3 seconds after the microphone opens; the button pulses (*Getting the microphone ready…*) and the bar appears when sound actually starts, so wait for the bar before speaking. Open the page with `?voicedebug` at the end of the address to see the measured noise, voice and gain after each recording. |
 | "They need to be online to receive a voice message" | Voice messages go over the direct connection like files; wait until the other person is online (their chat header shows *Online*) and try again. Your recording is kept meanwhile. |
 | "Too many attempts" at sign-in | The login throttle (5 failures per 15 minutes per IP and account) kicked in; wait and retry. |
