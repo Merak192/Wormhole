@@ -247,10 +247,12 @@ Choose the method used for what you send: **AES-256** (default, recommended) or 
 
 Sits second to last, just above About. It lets you change your username and password and set a small profile. **Your 8-digit ID never changes**, and friendships, history and files all refer to people by ID, so nothing breaks when you rename.
 
+The page is a short list of rows. **No input bars are shown until you press a row's button** (*Change*, *Edit*, *Change password*); the form opens under that row and closes again after saving, on **Cancel**, or on **Esc** (which closes only the form; a second Esc closes Settings).
+
+- **Username** (first row of *Profile*): press *Change*, type the new name and confirm with your **current password**. The old name is released straight away and can be taken by someone else. You can sign in with the new username or with your ID. A username can be changed **once every 24 hours** (`USERNAME_COOLDOWN_MS` in `functions/_lib/auth.js`); only changing the capitals (`alice` → `Alice`) is free. Five wrong passwords lock the form for 15 minutes.
 - **About me** (up to 120 characters): a one-line status shown in your contact info, to accepted friends only.
 - **Avatar color:** twelve colors or *Default* (derived from your ID). Applied immediately.
-- **Username:** type a new one and confirm with your **current password**. The old name is released straight away and can be taken by someone else. You can sign in with the new username or with your ID. A username can be changed **once every 24 hours** (`USERNAME_COOLDOWN_MS` in `functions/_lib/auth.js`); only changing the capitals (`alice` → `Alice`) is free. Five wrong passwords lock the form for 15 minutes.
-- **Password:** enter the current password and the new one twice (8–128 characters, different from the current). **Every other device is signed out** and returns to the sign-in screen within about a minute; this device stays signed in. Five wrong "current password" attempts lock the form for 15 minutes.
+- **Password** (under *Sign-in*): enter the current password and the new one twice (8–128 characters, different from the current). **Every other device is signed out** and returns to the sign-in screen within about a minute; this device stays signed in. Five wrong "current password" attempts lock the form for 15 minutes.
 - **Your ID** with a Copy button, and **Sign out**.
 
 Friends see a new username, about-me line or color the next time their app refreshes the friends list: every minute, and whenever the tab becomes visible again (longer if KV is slow to propagate). The same refresh updates *your* other devices.
