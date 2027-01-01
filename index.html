@@ -3651,7 +3651,14 @@ function rowHTML(c) {
       <span class="conv-bot"><span class="conv-last">${esc(lastPreview(c))}</span><span class="badge" data-n="${c.unread}">${c.unread || ''}</span></span>
     </span></button>`;
 }
+/* Set once /api/friends/list has answered successfully. Until then an empty
+   `people` means "not known yet", NOT "no friends". */
+let friendsLoaded = false, friendsRetry = 0, friendsRetryMs = 1000;
 function renderList() {
+  if (!friendsLoaded && !people.length) {
+    if (!convList.querySelector('.conv-sk')) listSkeleton();   // don't restart the shimmer
+    return;
+  }
   const q = state.q.trim().toLowerCase();
   const list = people.filter(c => !q || c.name.toLowerCase().includes(q) || lastPreview(c).toLowerCase().includes(q));
   convList.innerHTML = list.length ? list.map(rowHTML).join('')
@@ -6511,7 +6518,8 @@ async function loadFriends() {
   const me = meId(); if (!me) return;
   try {
     const r = await api('/api/friends/list');
-    if (!r.ok || !r.data) return;
+    if (!r.ok || !r.data) return retryFriends();
+    friendsLoaded = true; clearTimeout(friendsRetry);
     for (const f of r.data.friends || []) { addFriendToList(f); updateFriendProfile(f); }
     for (const q of r.data.requests || []) {
       const entry = { uuid: q.uuid, username: q.username, by: q.by };
@@ -6532,7 +6540,14 @@ async function loadFriends() {
     for (const f of (r.data.friends || []).slice(0, 5)) {
       if (!p2p.has(f.id)) void ensureP2P(f.id);
     }
-  } catch (e) { /* offline / no server; friends list stays empty */ }
+  } catch (e) { retryFriends(); }
+}
+/* Only the FIRST successful load is retried (1s, 2s, 4s … up to 15s). */
+function retryFriends() {
+  if (friendsLoaded) return;
+  clearTimeout(friendsRetry);
+  friendsRetry = setTimeout(loadFriends, friendsRetryMs);
+  friendsRetryMs = Math.min(friendsRetryMs * 2, 15000);
 }
 
 /* ---- friends' profiles (username, avatar color, about-me) stay current --------------------------------------------
